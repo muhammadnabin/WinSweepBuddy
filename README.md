@@ -1,7 +1,7 @@
 # Win Sweep Buddy
 
 **Mark 1.0.0** — a safe, dark green/cyan Windows 11 cleaner, crafted by **Muhammad Nabin**.
-Built with **Tauri 2 + Rust + React/TypeScript**: small native exe, exact custom UI, fast reliable cleaning.
+Built with **Tauri 2 + Rust + TypeScript**: small native exe, fast reliable cleaning. The UI in `index.html` is the approved Space design ported literally (100% same-to-same — same CSS, markup and script); `src/App.tsx` only bridges it to the Rust backend with real data.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2011-22D3EE)
 ![Version](https://img.shields.io/badge/version-Mark%201.0.0-2DFFA8)
@@ -9,7 +9,7 @@ Built with **Tauri 2 + Rust + React/TypeScript**: small native exe, exact custom
 
 ## Download
 
-Grab **Setup** (installer) or **Portable** (ZIP) from
+Grab **Setup** (installer) or **Portable** (single exe, no install) from
 [Releases](https://github.com/muhammadnabin/WinSweepBuddy/releases).
 
 ## What it does

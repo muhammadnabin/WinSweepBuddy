@@ -1,1 +1,55 @@
-{"$schema":"https://schema.tauri.app/config/2","app":{"security":{"csp":null},"windows":[{"center":true,"decorations":false,"height":780,"label":"main","maximizable":false,"minHeight":780,"minWidth":900,"minimizable":true,"resizable":false,"shadow":true,"title":"Win Sweep Buddy","transparent":false,"width":1180}]},"build":{"beforeBuildCommand":"npm run build","beforeDevCommand":"npm run dev","devUrl":"http://localhost:1420","frontendDist":"../dist"},"bundle":{"active":true,"copyright":"Free to use · © 2026 Muhammad Nabin · All rights reserved","icon":["icons/icon.ico"],"longDescription":"Win Sweep Buddy Mark 1.0.0 — safe one-click Windows 11 cleaner. Whitelist-only paths, cache-only browser cleaning, honest freed/skipped report. Crafted by Muhammad Nabin.","publisher":"Muhammad Nabin","shortDescription":"Safe Windows 11 cleaner","targets":["nsis"],"windows":{"nsis":{"installMode":"currentUser","languages":["English"]}}},"identifier":"com.muhammadnabin.winsweepbuddy","productName":"Win Sweep Buddy","version":"1.0.0"}
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": null
+    },
+    "windows": [
+      {
+        "center": true,
+        "decorations": false,
+        "height": 720,
+        "label": "main",
+        "maximizable": false,
+        "minHeight": 720,
+        "minWidth": 900,
+        "minimizable": true,
+        "resizable": false,
+        "shadow": true,
+        "title": "Win Sweep Buddy",
+        "transparent": false,
+        "width": 1240
+      }
+    ]
+  },
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "bundle": {
+    "active": true,
+    "copyright": "Free to use \u00b7 \u00a9 2026 Muhammad Nabin \u00b7 All rights reserved",
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "longDescription": "Win Sweep Buddy Mark 1.0.0 \u2014 safe one-click Windows 11 cleaner. Whitelist-only paths, cache-only browser cleaning, honest freed/skipped report. Crafted by Muhammad Nabin.",
+    "publisher": "Muhammad Nabin",
+    "shortDescription": "Safe Windows 11 cleaner",
+    "targets": [
+      "nsis"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "English"
+        ]
+      }
+    }
+  },
+  "identifier": "com.muhammadnabin.winsweepbuddy",
+  "productName": "Win Sweep Buddy",
+  "version": "1.0.0"
+}
