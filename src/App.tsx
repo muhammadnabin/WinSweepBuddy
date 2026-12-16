@@ -10,7 +10,7 @@
 // 1240x720 (the Dashboard size) — Settings/Large/Duplicate no longer
 // shrink the window; their content stretches to fit the same size.
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // UI languages: English (EN, default) and Bangla (BN — বাংলা), switchable
 // in Settings. Full EN/BN tables live in the Space script in index.html;
@@ -62,7 +62,7 @@ interface ScanResult {
   ram_used: number; ram_total: number; ram_pct: number; drives: Drive[];
 }
 interface CleanReport { freed: number; skipped: number; skipped_files: number; notes: string[]; cancelled: boolean }
-interface FileItem { name: string; path: string; size: number; extra: string }
+interface FileItem { name: string; path: string; size: number; extra: string; group: string }
 interface Settings {
   toggles: Record<string, boolean>; browsers: Record<string, boolean>;
   reminder: boolean; schedule: boolean; repeat: string; day: string;
@@ -109,7 +109,8 @@ export function fmt(b: number): string {
   return `${b} B`;
 }
 const fmtHTML = (b: number) => fmt(b).replace(/\b(GB|MB|KB|B)\b/, '<span class="unit">$1</span>');
-const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 let popupTimer = 0;
 function popup(title: string, msg: string, opts: { busy?: boolean; warn?: boolean; progress?: number } = {}) {
@@ -130,7 +131,22 @@ function popupProgress(msg: string, pct: number) {
   if (fill) fill.style.width = `${pct}%`;
 }
 
-function persist() { invoke("set_settings", { settings }).catch(() => {}); }
+// Coalesce rapid toggle presses into one save (each save used to hit
+// disk + schtasks per click). flushPersist() runs before a clean so
+// Rust always reads the toggles the user just set.
+let persistTimer = 0;
+let persistPending = false;
+function persist() {
+  persistPending = true;
+  window.clearTimeout(persistTimer);
+  persistTimer = window.setTimeout(() => { void flushPersist(); }, 250);
+}
+async function flushPersist() {
+  window.clearTimeout(persistTimer);
+  if (!persistPending) return;
+  persistPending = false;
+  try { await invoke("set_settings", { settings }); } catch { /* keep UI state */ }
+}
 const isOn = (id: string) => settings.toggles[id] ?? DEFAULT_ON[id];
 const browserOn = (name: string) => settings.browsers[name] ?? true;
 function catSize(id: string): number {
@@ -157,10 +173,15 @@ function paintCats(listId: string, totalId: string, ids: string[]) {
   const totalEl = document.getElementById(totalId);
   if (totalEl) totalEl.innerHTML = fmtHTML(selectedTotal(ids));
 }
+let lastPillsSig = "";
 function paintBrowsers(row: HTMLElement) {
   if (!scan) return;
   const mount = $<HTMLElement>(".browser-pills", row);
   if (!mount) return;
+  // Skip rebuilding pills (and their listeners) on unrelated repaints.
+  const sig = scan.browsers.map((b) => `${b.name}:${b.size}:${browserOn(b.name)}`).join("|");
+  if (sig === lastPillsSig && mount.childElementCount) return;
+  lastPillsSig = sig;
   mount.innerHTML = scan.browsers.map((b) => {
     const on = browserOn(b.name);
     const mb = Math.round(b.size / (1 << 20));
@@ -180,8 +201,10 @@ function paintDashboard() {
   if (!scan) return;
   const quickJunk = QUICK_IDS.reduce((a, id) => a + catSize(id), 0);
   const deepJunk = DEEP_IDS.reduce((a, id) => a + (scan?.sizes[id] ?? 0), 0);
+  // Standby RAM is not junk and must not drag the health score down.
+  const healthDeep = Math.max(0, deepJunk - (scan.sizes.ram ?? 0));
   const health = Math.max(5, Math.min(100, Math.round(
-    100 - Math.min(45, (quickJunk / GB) * 6) - Math.min(25, (deepJunk / GB) * 3)
+    100 - Math.min(45, (quickJunk / GB) * 6) - Math.min(25, (healthDeep / GB) * 3)
     - Math.max(0, (scan.ram_pct - 70) * 0.4))));
   // Animate number, arc and glow together from the currently displayed
   // value. Before, the number snapped instantly while the arc transitioned
@@ -264,6 +287,9 @@ function paintDrives() {
     `<b class="ok">${ok} Healthy</b> · <b class="warn">${drives.length - ok} Warning</b>`;
   const mount = $<HTMLElement>(".drives");
   if (!mount) return;
+  const sig = drives.map((d) => `${d.name}:${d.free}:${d.used_pct}`).join("|");
+  if (sig === mount.dataset.sig) return; // unchanged: no DOM rebuild
+  mount.dataset.sig = sig;
   const cols = Math.max(1, Math.min(6, drives.length));
   mount.dataset.cols = String(cols);
   mount.style.setProperty("--drive-cols", String(cols));
@@ -335,6 +361,7 @@ async function runScan(announce: boolean, silent = false) {
     }
     return;
   }
+  busy = true;
   if (btn) {
     btn.disabled = true; btn.classList.add("is-scanning");
     btn.style.setProperty("--p", "0%"); btn.style.setProperty("--pnum", "0");
@@ -354,6 +381,7 @@ async function runScan(announce: boolean, silent = false) {
   try { scan = await invoke<ScanResult>("scan"); lastScanAt = new Date(); } catch { /* keep previous */ }
   window.clearInterval(iv);
   $("#scanline")?.classList.remove("on");
+  busy = false;
   paintAll();
   const junk = QUICK_IDS.reduce((a, id) => a + catSize(id), 0);
   popup(t().scanDone, `${fmt(junk)} ${t().junkReady} · 6 ${t().categories}.`);
@@ -383,7 +411,10 @@ async function runScan(announce: boolean, silent = false) {
 async function runClean(which: "quick" | "deep") {
   const ids = which === "quick" ? QUICK_IDS : DEEP_IDS;
   const selected = selectedTotal(ids);
-  if (selected <= 0) { popup(t().nothingSelected, t().toggleFirst, { warn: true }); return; }
+  // Zero measured bytes can still be real work (Privacy registry/Recent
+  // clearing, standby release): only block when nothing is toggled on.
+  if (!ids.some(isOn)) { popup(t().nothingSelected, t().toggleFirst, { warn: true }); return; }
+  await flushPersist();
   if (which === "deep" && isOn("winold") && Date.now() > winOldArmedUntil) {
     winOldArmedUntil = Date.now() + 8000;
     popup(t().careful, t().winOldWarn, { warn: true });
@@ -508,7 +539,7 @@ async function runFileScan(kind: "large" | "duplicate" | "leftovers", btn: HTMLB
   } else if (kind === "duplicate") {
     const groups = new Map<string, FileItem[]>();
     items.forEach((f) => {
-      const key = `${f.name}|${f.size}`;
+      const key = f.group || `${f.name}|${f.size}`;
       groups.set(key, [...(groups.get(key) ?? []), f]);
     });
     const mount = $("#dupList");
@@ -578,6 +609,12 @@ function intercept(id: string, handler: (btn: HTMLButtonElement) => void) {
 }
 
 export async function initBridge() {
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && busy) {
+      invoke("cancel").catch(() => {});
+      popup(t().cancelled, t().cancelled, { warn: true });
+    }
+  });
   intercept("minBtn", () => { getCurrentWindow().minimize().catch(() => {}); });
   intercept("closeBtn", () => { getCurrentWindow().close().catch(() => {}); });
   const titlebar = $("#titlebar");
@@ -591,15 +628,20 @@ export async function initBridge() {
     e.stopPropagation();
     getCurrentWindow().center().catch(() => {});
   }, true);
-  // Lock the one Dashboard size once at startup; page switches never
-  // resize the window, so Settings/Large/Duplicate stay 1240x720 too.
-  getCurrentWindow().setSize(new LogicalSize(WINDOW_WIDTH, WINDOW_HEIGHT)).catch(() => {});
+  // Window size is fixed 1240x720 in tauri.conf.json on every page.
+  // No startup setSize: the extra resize repainted the native frame.
+  void WINDOW_WIDTH; void WINDOW_HEIGHT;
   intercept("scanBtn", () => { if (!busy) void runScan(false); });
   intercept("cleanBtn", () => { if (!busy) void runClean("quick"); });
   intercept("deepBtn", () => { if (!busy) void runClean("deep"); });
   intercept("scanLargeBtn", (btn) => void runFileScan("large", btn));
   intercept("scanDupBtn", (btn) => void runFileScan("duplicate", btn));
   intercept("scanLeftoverBtn", (btn) => void runFileScan("leftovers", btn));
+  intercept("licenceBtn", () => {
+    invoke<string>("save_licence")
+      .then((path) => popup("Licence downloaded", path))
+      .catch(() => popup("Licence", "Could not save the licence file.", { warn: true }));
+  });
   intercept("openLogBtn", () => {
     popup(t().opening, "%LOCALAPPDATA%\\WinSweepBuddy\\logs\\winsweep.log");
     invoke("open_log").catch(() => {});

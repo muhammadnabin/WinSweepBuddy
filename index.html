@@ -2556,7 +2556,6 @@
      stretches to fit the same window (rules at the end of this layer). */
   @font-face{font-family:"Handjet";src:url("assets/Handjet.ttf") format("truetype");font-weight:400 700}
   @font-face{font-family:"Pixelify Sans";src:url("assets/PixelifySans.ttf") format("truetype");font-weight:500 700}
-  @font-face{font-family:"Hind Siliguri";src:url("assets/HindSiliguri.ttf") format("truetype");font-weight:400 700}
   html,body{height:100%;overflow:hidden}
   body{padding:0}
   .window,.window.wide,.window.settings-view,.window.minimized{width:100vw;height:100vh}
@@ -2625,6 +2624,19 @@
   .scan-card,.file-section,.dup-group{min-width:0;box-sizing:border-box}
   .file,.dup-copy{min-width:0}
   .file .tx,.dup-copy .tx{min-width:0}
+
+  /* About licence download: same line/height, whole line is the button */
+  #view-settings .set-about .licence button{display:flex;align-items:center;gap:7px;
+    width:100%;padding:0;border:none;background:none;cursor:pointer;text-align:left;
+    font:inherit;color:inherit}
+  #view-settings .set-about .licence button svg{width:14px;height:14px;flex:none;color:var(--cyan)}
+  #view-settings .set-about .licence .licence-dl{flex:none;color:var(--cyan);
+    border:1px solid var(--line);border-radius:7px;padding:2px 8px;
+    background:rgba(34,211,238,.07);white-space:nowrap}
+  #view-settings .set-about .licence button:hover .licence-dl{
+    background:rgba(34,211,238,.16);box-shadow:0 0 14px rgba(34,211,238,.25)}
+  #view-settings .set-about .licence button:focus-visible{
+    outline:2px solid var(--cyan);outline-offset:2px;border-radius:7px}
 </style>
 </head>
 <body class="wide-view">
@@ -2991,7 +3003,7 @@
             <div class="tx">
               <b>About</b>
               <p class="about-line"><span class="about-name">Win Sweep Buddy</span><span class="about-sep" aria-hidden="true">·</span><span class="about-credit"><span>Crafted by</span> <strong>Muhammad Nabin</strong></span></p>
-              <p class="licence">Free to use · © 2026 Muhammad Nabin · All rights reserved.</p>
+              <p class="licence"><button type="button" id="licenceBtn" aria-label="Download the Win Sweep Buddy licence file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 21h16"/></svg><span>Free to use · © 2026 Muhammad Nabin · All rights reserved.</span><span class="licence-dl">Licence file</span></button></p>
             </div>
             <span class="chip" style="font-family:'Handjet','Hind Siliguri',sans-serif;font-size:11.5px;font-weight:700;color:var(--green);border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:rgba(46,230,168,.07)">Mark 1.0.0</span>
           </div>
@@ -3396,7 +3408,7 @@
      ]},
     {icon:"thumb",   name:"Thumbnail Cache",   desc:"Previews Windows rebuilds automatically.",      gb:0.38, on:true,  tag:"safe"},
     {icon:"log",     name:"System Logs & Reports", desc:"Old error reports and setup logs.",               gb:0.19, on:true,  tag:"safe"},
-    {icon:"privacy", name:"Privacy Traces",    desc:"Clears recent, search & clipboard history; removes unpinned Quick Access shortcuts. Pinned items stay; files are never deleted.",gb:0.13, on:true,  tag:"safe"}
+    {icon:"privacy", name:"Privacy Traces",    desc:"Clears Recent, search history & unpinned Quick Access shortcuts. Pinned items stay; files are never deleted.",gb:0.13, on:true,  tag:"safe"}
   ];
   var deep = [
     {icon:"update",  name:"Windows Update Cache",   desc:"Installed update packages.",   gb:3.41, on:true,  tag:"safe"},
@@ -4156,7 +4168,7 @@
     "Thumbnail Cache":"থাম্বনেইল ক্যাশ","Previews Windows rebuilds automatically.":"প্রিভিউ, Windows নিজেই আবার বানিয়ে নেয়।",
     "System Logs & Reports":"সিস্টেম লগ ও রিপোর্ট","Old error reports and setup logs.":"পুরনো এরর রিপোর্ট ও সেটআপ লগ।",
     "Privacy Traces":"প্রাইভেসি ট্রেস",
-    "Clears recent, search & clipboard history; removes unpinned Quick Access shortcuts. Pinned items stay; files are never deleted.":
+    "Clears Recent, search history & unpinned Quick Access shortcuts. Pinned items stay; files are never deleted.":
       "রিসেন্ট, সার্চ ও ক্লিপবোর্ড হিস্ট্রি মুছে দেয়; আনপিন করা Quick Access শর্টকাট সরায়। পিন করা আইটেম থাকে; ফাইল কখনো মোছা হয় না।",
     "Safe":"নিরাপদ","Careful":"সাবধান",
     "Heavy Windows corners. “Careful” items ask first; locked files are skipped & reported.":

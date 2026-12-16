@@ -29,8 +29,9 @@ Grab **Setup** (installer) or **Portable** (single exe, no install) from
   location. Includes an Empty Folders & Old Installers finder. Nothing
   is ever auto-deleted here.
 - **Settings** — auto sweep reminder at 2 GB of junk, Daily/Weekly
-  scheduled clean (Sun–Sat, analog clock picker) that runs exactly the
-  Quick/Deep toggles you selected, activity log, sound effects with speaker on/off.
+  scheduled clean (Sun–Sat, analog clock picker) that runs the
+  Quick/Deep toggles you selected (Windows.old always needs the in-app
+  Careful confirm, never a silent scheduled delete), activity log, sound effects with speaker on/off.
 
 ## Safety first
 
@@ -42,12 +43,17 @@ Grab **Setup** (installer) or **Portable** (single exe, no install) from
 - Locked/in-use files are skipped and honestly reported
   (Freed vs Skipped), never counted as freed. Cleaning can be cancelled.
 - Prefetch cleaning only removes `.pf` files older than 7 days.
-- Privacy Traces removes recent/search history shortcuts only — pinned
-  items and original files stay, no clipboard history. It also turns
-  off Explorer Home account-based activity (OneDrive/Graph rows such
-  as Clipchamp "edited this"), which is not local history; re-enable
-  it any time in Folder Options → Privacy.
-- RAM clean releases standby memory only; apps stay open.
+- Privacy Traces removes Recent/search history and unpinned Quick
+  Access shortcuts — pinned items and original files stay, no
+  clipboard history. It also hides Explorer Recent / Frequent /
+  account-based Activity rows (OneDrive/Graph rows such as Clipchamp
+  "edited this"), which deleting shortcuts alone cannot remove;
+  re-enable any time in Folder Options → Privacy. Cleaning from Deep
+  Scan clears Recent too while the Privacy toggle is on.
+- RAM clean releases standby memory only; apps stay open. Released RAM
+  is reported separately and never counted as disk space freed.
+- A redirected TEMP/TMP variable is honoured only if it really points
+  at a temp folder, so personal folders can never become a clean target.
 - No registry cleaner, no fake speed/RAM booster claims.
 
 ## Look & feel
@@ -75,7 +81,8 @@ by CI before building; decode them the same way for a local build.
 ## Licence
 
 Free to use · © 2026 Muhammad Nabin · All rights reserved.
-See [LICENSE](LICENSE). You may use this software free of charge, but
+See [LICENSE](LICENSE) — or click the licence line in Settings →
+About to download the licence file. You may use this software free of charge, but
 you may not claim credit, redistribute, modify or reverse engineer it.
 
 **Crafted by Muhammad Nabin**

@@ -112,7 +112,12 @@ fn load_settings() -> Settings {
 fn save_settings(s: &Settings) {
     let _ = fs::create_dir_all(app_dir());
     if let Ok(j) = serde_json::to_string_pretty(s) {
-        let _ = fs::write(app_dir().join("settings.json"), j);
+        // Write-then-rename: a crash/power cut mid-write must not leave
+        // a truncated settings.json that resets every toggle/schedule.
+        let tmp = app_dir().join("settings.json.tmp");
+        if fs::write(&tmp, j).is_ok() {
+            let _ = fs::rename(&tmp, app_dir().join("settings.json"));
+        }
     }
 }
 
@@ -171,7 +176,18 @@ fn windir() -> PathBuf {
 }
 fn home() -> PathBuf { env_path("USERPROFILE") }
 
-fn walk_files(root: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+#[cfg(windows)]
+fn is_reparse(md: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // FILE_ATTRIBUTE_REPARSE_POINT: junctions/symlinks. DirEntry
+    // file_type does not flag every junction, so check attributes —
+    // cleaning must never walk through a junction into personal files.
+    md.file_attributes() & 0x400 != 0
+}
+#[cfg(not(windows))]
+fn is_reparse(_md: &fs::Metadata) -> bool { false }
+
+fn walk_files(root: &Path, out: &mut Vec<(PathBuf, u64)>, depth: u32) {
     if depth > 40 || CANCEL.load(Ordering::Relaxed) {
         return;
     }
@@ -179,29 +195,39 @@ fn walk_files(root: &Path, out: &mut Vec<PathBuf>, depth: u32) {
         Ok(m) => m,
         Err(_) => return,
     };
-    if md.file_type().is_symlink() {
+    if md.file_type().is_symlink() || is_reparse(&md) {
         return; // never follow links/junctions while cleaning
     }
     if md.is_file() {
-        out.push(root.to_path_buf());
+        out.push((root.to_path_buf(), md.len()));
         return;
     }
     if let Ok(rd) = fs::read_dir(root) {
         for e in rd.flatten() {
-            walk_files(&e.path(), out, depth + 1);
+            // DirEntry::metadata is symlink_metadata: links are seen, not
+            // followed, and the size comes free with the same stat.
+            let md = match e.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if md.file_type().is_symlink() || is_reparse(&md) {
+                continue;
+            }
+            if md.is_file() {
+                out.push((e.path(), md.len()));
+            } else if md.is_dir() {
+                walk_files(&e.path(), out, depth + 1);
+            }
         }
     }
 }
-fn all_files(root: &Path) -> Vec<PathBuf> {
+fn all_files(root: &Path) -> Vec<(PathBuf, u64)> {
     let mut v = Vec::new();
     walk_files(root, &mut v, 0);
     v
 }
 fn dir_size(p: &Path) -> u64 {
-    all_files(p)
-        .iter()
-        .map(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0))
-        .sum()
+    all_files(p).iter().map(|(_, n)| *n).sum()
 }
 fn safe_dirs(root: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     if depth == 0 {
@@ -210,7 +236,11 @@ fn safe_dirs(root: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     if let Ok(rd) = fs::read_dir(root) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_dir() {
+            let is_real_dir = e
+                .metadata()
+                .map(|m| m.is_dir() && !m.file_type().is_symlink() && !is_reparse(&m))
+                .unwrap_or(false);
+            if is_real_dir {
                 out.push(p.clone());
                 safe_dirs(&p, depth - 1, out);
             }
@@ -233,7 +263,14 @@ pub fn browsers() -> Vec<BrowserInfo> {
         ("Brave", local().join(r"BraveSoftware\Brave-Browser\User Data")),
         ("Opera", roaming().join(r"Opera Software\Opera Stable")),
     ];
-    let cache_names = ["Cache", "Code Cache", "GPUCache", "cache2", "ShaderCache", "GrShaderCache"];
+    let cache_names = [
+        "Cache", "Code Cache", "GPUCache", "cache2", "ShaderCache", "GrShaderCache",
+        // Service Worker cache storage + Dawn/Graphite shader caches +
+        // Firefox startup cache: all rebuildable cache, never cookies,
+        // logins, passwords or site settings.
+        "CacheStorage", "DawnGraphiteCache", "DawnWebGPUCache", "GraphiteDawnCache",
+        "Media Cache", "startupCache",
+    ];
     let mut list = Vec::new();
     for (name, root) in defs {
         if !root.is_dir() {
@@ -257,17 +294,35 @@ pub fn browsers() -> Vec<BrowserInfo> {
     list
 }
 
+/// A TEMP/TMP environment variable is user-editable: if it ever pointed
+/// at Documents or a drive root, recursive temp cleaning would delete
+/// personal files. Only accept a path that actually looks like a temp
+/// folder (named Temp/Tmp, or inside LocalAppData / Windows).
+fn is_safe_temp_path(p: &Path) -> bool {
+    let lower = p.to_string_lossy().to_lowercase().replace('/', "\\");
+    if lower.len() <= 3 {
+        return false; // drive root, never
+    }
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    name == "temp"
+        || name == "tmp"
+        || lower.contains("\\appdata\\local\\temp")
+        || lower.ends_with("\\windows\\temp")
+}
+
 fn temp_paths() -> Vec<PathBuf> {
     let mut v = vec![
-        std::env::temp_dir(),
         local().join("Temp"),
         windir().join("Temp"),
         windir().join("Prefetch"),
     ];
-    for key in ["TEMP", "TMP"] {
-        let e = env_path(key);
-        if !e.as_os_str().is_empty() {
-            v.push(e);
+    // %temp% / %tmp% honoured only when they point at a real temp folder.
+    for cand in [std::env::temp_dir(), env_path("TEMP"), env_path("TMP")] {
+        if !cand.as_os_str().is_empty() && is_safe_temp_path(&cand) {
+            v.push(cand);
         }
     }
     // %prefetch% is not a standard Windows variable; it means
@@ -310,10 +365,11 @@ fn paths_for(id: &str, s: &Settings) -> Vec<PathBuf> {
     match id {
         "temp" => temp_paths(),
         "thumb" => vec![local().join(r"Microsoft\Windows\Explorer")],
+        // Minidump belongs to Deep "dumps" only: listing it here too
+        // double-counted the same bytes in Quick + Deep scan totals.
         "logs" => vec![
             local().join(r"Microsoft\Windows\WER"),
             windir().join("Logs"),
-            windir().join("Minidump"),
         ],
         "privacy" => vec![roaming().join(r"Microsoft\Windows\Recent")], // see privacy_files()
         "wu" => vec![windir().join(r"SoftwareDistribution\Download")],
@@ -327,6 +383,7 @@ fn paths_for(id: &str, s: &Settings) -> Vec<PathBuf> {
         }
         "dumps" => vec![
             windir().join("Minidump"),
+            windir().join("MEMORY.DMP"), // full memory dump, often GBs
             local().join("CrashDumps"),
             windir().join("LiveKernelReports"),
         ],
@@ -337,6 +394,7 @@ fn paths_for(id: &str, s: &Settings) -> Vec<PathBuf> {
         "delivery" => vec![
             windir().join(r"SoftwareDistribution\DeliveryOptimization"),
             windir().join(r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization"),
+            env_path("ProgramData").join(r"Microsoft\Windows\DeliveryOptimization"),
         ],
         "browser" => browsers()
             .into_iter()
@@ -346,16 +404,29 @@ fn paths_for(id: &str, s: &Settings) -> Vec<PathBuf> {
         _ => vec![],
     }
 }
-fn files_for(id: &str, s: &Settings) -> Vec<PathBuf> {
+fn files_for(id: &str, s: &Settings) -> Vec<(PathBuf, u64)> {
     if id == "thumb" {
-        return thumb_files();
+        return thumb_files()
+            .into_iter()
+            .map(|f| {
+                let n = fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                (f, n)
+            })
+            .collect();
     }
     if id == "privacy" {
-        return privacy_files(&roaming().join(r"Microsoft\Windows\Recent"));
+        return privacy_files(&roaming().join(r"Microsoft\Windows\Recent"))
+            .into_iter()
+            .map(|f| {
+                let n = fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                (f, n)
+            })
+            .collect();
     }
-    let mut files: Vec<PathBuf> = paths_for(id, s).iter().flat_map(|p| all_files(p)).collect();
+    let mut files: Vec<(PathBuf, u64)> =
+        paths_for(id, s).iter().flat_map(|p| all_files(p)).collect();
     if id == "temp" {
-        files.retain(|f| is_old_prefetch(f));
+        files.retain(|(f, _)| is_old_prefetch(f));
     }
     files
 }
@@ -374,7 +445,10 @@ fn privacy_files(recent: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    for sub in ["AutomaticDestinations", "CustomDestinations"] {
+    // CustomDestinations is NOT touched: it stores PINNED jump-list
+    // items, and pinned items must stay. AutomaticDestinations is the
+    // recent/frequent history (Quick Access pins file kept below).
+    for sub in ["AutomaticDestinations"] {
         if let Ok(rd) = fs::read_dir(recent.join(sub)) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_lowercase();
@@ -390,65 +464,106 @@ fn privacy_files(recent: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Explorer Home "Recent / Activity" rows such as OneDrive Clipchamp
-/// projects ("… edited this") are NOT local Recent shortcuts — they are
-/// account-based insights fetched from the Microsoft account / OneDrive
-/// (Graph), so deleting Recent .lnk files can never remove them. The
-/// Folder Options privacy checkbox "Include account-based insights,
-/// recent, favorite, and recommended files" is this HKCU DWORD; setting
-/// it to 0 stops Explorer requesting/displaying that cloud activity.
-/// Local Recent and pinned Quick Access folders are untouched, no file
-/// is deleted, and the user can re-enable it in Folder Options.
+/// Explorer Home / sidebar "Recent", frequent (unpinned Quick Access)
+/// and account-based Activity rows are NOT removed by deleting Recent
+/// .lnk files alone: Explorer caches them in memory, rebuilds them from
+/// RecentDocs/UserAssist/jump-list data, and (for OneDrive/Clipchamp
+/// "edited this" rows) fetches them from the Microsoft account. That is
+/// why they survived earlier Privacy cleans on the user's PC. The fix
+/// layers every mechanism Explorer itself uses:
+///  1. Folder Options privacy DWORDs off — ShowRecent, ShowFrequent and
+///     ShowCloudFilesInQuickAccess = 0 — so Explorer neither shows nor
+///     requests Recent / frequent / cloud rows (pinned folders stay).
+///  2. SHAddToRecentDocs(SHARD_PIDL, NULL) — Explorer's own clear-history.
+///  3. History registry trees deleted (RecentDocs, UserAssist,
+///     FeatureUsage, TypedPaths, WordWheelQuery, RunMRU, ComDlg32 MRUs).
+///  4. Recent .lnk + jump-list files deleted by the caller (pinned Quick
+///     Access database f01b4d95cf55d32a always kept, originals untouched).
+///  5. Shell change notifications + WM_SETTINGCHANGE so open Explorer
+///     windows refresh at once instead of showing cached rows.
+/// All values are HKCU and reversible in Folder Options -> Privacy.
+const PRIVACY_HIDE_VALUES: &[(&str, &str, u32)] = &[
+    (
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer",
+        "ShowRecent",
+        0,
+    ),
+    (
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer",
+        "ShowFrequent",
+        0,
+    ),
+    (
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer",
+        "ShowCloudFilesInQuickAccess",
+        0,
+    ),
+];
+/// Back-compat name for the cloud-activity value (tests / docs).
+#[allow(dead_code)]
 const PRIVACY_CLOUD_ACTIVITY_OFF: (&str, &str, u32) = (
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
     "ShowCloudFilesInQuickAccess",
     0,
 );
+const PRIVACY_DELETE_KEYS: &[&str] = &[
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\WordWheelQuery",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\LastVisitedPidlMRU",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\FirstFolder",
+];
 
-/// Mimic Explorer's own "Clear File Explorer history": clears Recent
-/// activity + frequent (unpinned) Quick Access folders, keeps pinned
-/// folders and every original file. Also drops search/run/typed-path
-/// history keys and turns off account-based (OneDrive/Graph) activity
-/// in Explorer Home, which local history clearing cannot remove.
 #[cfg(windows)]
 fn clear_explorer_history() {
     unsafe {
-        // SHARD_PIDL = 1, pv = NULL clears all usage data.
+        // Registry first, via the Win32 API directly (no reg.exe process
+        // spawns: faster, no console flash, real error codes to log).
+        let mut hidden = 0;
+        for (key, name, value) in PRIVACY_HIDE_VALUES {
+            if win::reg_set_dword(key, name, *value) {
+                hidden += 1;
+            }
+        }
+        let mut deleted = 0;
+        for key in PRIVACY_DELETE_KEYS {
+            if win::reg_delete_tree(key) {
+                deleted += 1;
+            }
+        }
+        // SHARD_PIDL = 1, pv = NULL clears all usage data (Recent +
+        // frequent Quick Access), keeping pinned folders.
         win::SHAddToRecentDocs(1, std::ptr::null());
-    }
-    use std::os::windows::process::CommandExt;
-    let (key, name, value) = PRIVACY_CLOUD_ACTIVITY_OFF;
-    let _ = Command::new("reg")
-        .args([
-            "add",
-            key,
-            "/v",
-            name,
-            "/t",
-            "REG_DWORD",
-            "/d",
-            &value.to_string(),
-            "/f",
-        ])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output();
-    for key in [
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs",
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths",
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\WordWheelQuery",
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU",
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU",
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\LastVisitedPidlMRU",
-    ] {
-        let _ = Command::new("reg")
-            .args(["delete", key, "/f"])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output();
-    }
-    unsafe {
-        // SHCNE_ASSOCCHANGED: tell Explorer to refresh its Home view so
-        // the cloud Activity rows disappear without restarting Explorer.
+        // Refresh open Explorer windows: Recent folder contents changed,
+        // associations changed, and shell settings changed.
+        let recent = roaming().join(r"Microsoft\Windows\Recent");
+        let w = win::wide(&recent.to_string_lossy());
+        // SHCNE_UPDATEDIR=0x1000, SHCNF_PATHW=0x0005
+        win::SHChangeNotify(0x1000, 0x0005, w.as_ptr() as *const u8, std::ptr::null());
+        // SHCNE_ASSOCCHANGED=0x08000000, SHCNF_IDLIST=0
         win::SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null());
+        // WM_SETTINGCHANGE broadcast so Explorer re-reads Show* values.
+        let shell = win::wide("ShellState");
+        let mut result: usize = 0;
+        win::SendMessageTimeoutW(
+            0xffff, // HWND_BROADCAST
+            0x001A, // WM_SETTINGCHANGE
+            0,
+            shell.as_ptr() as isize,
+            0x0002, // SMTO_ABORTIFHUNG
+            1000,
+            &mut result,
+        );
+        log(&format!(
+            "Privacy: Recent/Frequent/Cloud hidden ({}/{} values), {} history keys cleared",
+            hidden,
+            PRIVACY_HIDE_VALUES.len(),
+            deleted
+        ));
     }
 }
 #[cfg(not(windows))]
@@ -458,10 +573,7 @@ fn size_for(id: &str, s: &Settings) -> u64 {
     match id {
         "recycle" => recycle_size(),
         "ram" => standby_bytes(),
-        _ => files_for(id, s)
-            .iter()
-            .map(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0))
-            .sum(),
+        _ => files_for(id, s).iter().map(|(_, n)| *n).sum(),
     }
 }
 pub fn fmt(b: u64) -> String {
@@ -560,11 +672,25 @@ mod win {
             flags: u32,
         ) -> i32;
         pub fn SHChangeNotify(event: i32, flags: u32, item1: *const u8, item2: *const u8);
+        pub fn SHGetKnownFolderPath(
+            id: *const Guid,
+            flags: u32,
+            token: isize,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[repr(C)]
+    pub struct Guid {
+        pub d1: u32,
+        pub d2: u16,
+        pub d3: u16,
+        pub d4: [u8; 8],
     }
     #[link(name = "ole32")]
     extern "system" {
         pub fn CoInitializeEx(reserved: *const u8, coinit: u32) -> i32;
         pub fn CoUninitialize();
+        pub fn CoTaskMemFree(ptr: *mut u8);
     }
     #[repr(C)]
     pub struct Margins {
@@ -583,7 +709,79 @@ mod win {
         ) -> i32;
         pub fn DwmExtendFrameIntoClientArea(hwnd: isize, margins: *const Margins) -> i32;
     }
+    #[link(name = "advapi32")]
     extern "system" {
+        pub fn RegCreateKeyExW(
+            key: isize,
+            sub: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            access: u32,
+            security: *const u8,
+            result: *mut isize,
+            disposition: *mut u32,
+        ) -> i32;
+        pub fn RegSetValueExW(
+            key: isize,
+            name: *const u16,
+            reserved: u32,
+            ty: u32,
+            data: *const u8,
+            len: u32,
+        ) -> i32;
+        pub fn RegDeleteTreeW(key: isize, sub: *const u16) -> i32;
+        pub fn RegCloseKey(key: isize) -> i32;
+    }
+    pub fn reg_set_dword(subkey: &str, name: &str, value: u32) -> bool {
+        unsafe {
+            let hkcu: isize = 0x8000_0001u32 as i32 as isize;
+            let mut key: isize = 0;
+            // KEY_SET_VALUE = 0x0002
+            if RegCreateKeyExW(
+                hkcu,
+                wide(subkey).as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                0x0002,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return false;
+            }
+            // REG_DWORD = 4
+            let ok = RegSetValueExW(
+                key,
+                wide(name).as_ptr(),
+                0,
+                4,
+                &value as *const u32 as *const u8,
+                4,
+            ) == 0;
+            RegCloseKey(key);
+            ok
+        }
+    }
+    pub fn reg_delete_tree(subkey: &str) -> bool {
+        unsafe {
+            let hkcu: isize = 0x8000_0001u32 as i32 as isize;
+            // ERROR_SUCCESS, or ERROR_FILE_NOT_FOUND (already gone = clear).
+            matches!(RegDeleteTreeW(hkcu, wide(subkey).as_ptr()), 0 | 2)
+        }
+    }
+    extern "system" {
+        pub fn SendMessageTimeoutW(
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
         pub fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
         pub fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
         pub fn SetWindowPos(
@@ -595,6 +793,15 @@ mod win {
             cy: i32,
             flags: u32,
         ) -> i32;
+        pub fn CallWindowProcW(
+            prev: isize,
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        pub fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        pub fn EnumChildWindows(hwnd: isize, cb: isize, lparam: isize) -> i32;
     }
     // Performance Data Helper lives in pdh.lib, which Rust does not link by
     // default on Windows — without this the MSVC link fails with LNK2019
@@ -721,7 +928,7 @@ fn purge_standby() -> bool {
 #[cfg(not(windows))]
 fn purge_standby() -> bool { false }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Drive {
     pub name: String,
     pub total: u64,
@@ -766,7 +973,7 @@ fn drives() -> Vec<Drive> {
 fn drives() -> Vec<Drive> { vec![] }
 
 // ---------------------------------------------------------------- scan/clean
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct ScanResult {
     pub sizes: HashMap<String, u64>,
     pub browsers: Vec<BrowserInfo>,
@@ -776,20 +983,67 @@ pub struct ScanResult {
     pub drives: Vec<Drive>,
 }
 fn do_scan() -> ScanResult {
+    // Short cache: startup + a manual SCAN tap (or clean-rescan) can ask
+    // twice in quick succession; a 2s-old result is identical work saved.
+    // Invalidated by every clean, so post-clean status is always fresh.
+    if let Ok(cache) = SCAN_CACHE.lock() {
+        if let Some((at, result)) = &*cache {
+            if at.elapsed() < Duration::from_secs(2) {
+                return result.clone();
+            }
+        }
+    }
     CANCEL.store(false, Ordering::Relaxed);
     let s = load_settings();
-    let mut sizes = HashMap::new();
-    for c in quick_cats().into_iter().chain(deep_cats()) {
-        sizes.insert(c.id.clone(), size_for(&c.id, &s));
-    }
+    // Browsers walked once (was twice: category size + pill list).
+    let browser_list = browsers();
+    let browser_size: u64 = browser_list
+        .iter()
+        .filter(|b| s.browsers.get(&b.name).copied().unwrap_or(true))
+        .map(|b| b.size)
+        .sum();
+    // All 12 categories in parallel: each walks different folders, so the
+    // scan takes as long as the slowest category, not the sum of all.
+    let cats: Vec<Cat> = quick_cats().into_iter().chain(deep_cats()).collect();
+    let sizes: HashMap<String, u64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = cats
+            .iter()
+            .map(|c| {
+                let s = &s;
+                scope.spawn(move || {
+                    let n = if c.id == "browser" {
+                        browser_size
+                    } else {
+                        size_for(&c.id, s)
+                    };
+                    (c.id.clone(), n)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
     let (ram_used, ram_total, ram_pct) = ram();
-    ScanResult {
+    let result = ScanResult {
         sizes,
-        browsers: browsers(),
+        browsers: browser_list,
         ram_used,
         ram_total,
         ram_pct,
         drives: drives(),
+    };
+    if let Ok(mut cache) = SCAN_CACHE.lock() {
+        *cache = Some((std::time::Instant::now(), result.clone()));
+    }
+    result
+}
+static SCAN_CACHE: std::sync::Mutex<Option<(std::time::Instant, ScanResult)>> =
+    std::sync::Mutex::new(None);
+fn invalidate_scan_cache() {
+    if let Ok(mut cache) = SCAN_CACHE.lock() {
+        *cache = None;
     }
 }
 
@@ -801,6 +1055,35 @@ pub struct CleanReport {
     pub notes: Vec<String>,
     pub cancelled: bool,
 }
+/// Remove now-empty subfolders under a cleaned whitelist root (the root
+/// itself always stays, links/junctions are never followed or removed).
+/// Without this, thousands of empty temp/update folders accumulate even
+/// though every file inside them was cleaned.
+fn prune_empty_dirs(root: &Path, depth: u32) {
+    if depth > 40 || CANCEL.load(Ordering::Relaxed) {
+        return;
+    }
+    let md = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if !md.is_dir() || md.file_type().is_symlink() || is_reparse(&md) {
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(root) {
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_dir() && !m.file_type().is_symlink() && !is_reparse(&m) {
+                    let p = e.path();
+                    prune_empty_dirs(&p, depth + 1);
+                    // remove_dir only succeeds when truly empty.
+                    let _ = fs::remove_dir(&p);
+                }
+            }
+        }
+    }
+}
+
 fn do_clean(cats: &[Cat], s: &mut Settings) -> CleanReport {
     CANCEL.store(false, Ordering::Relaxed);
     let (mut freed, mut skipped, mut skip_files) = (0u64, 0u64, 0u32);
@@ -815,7 +1098,9 @@ fn do_clean(cats: &[Cat], s: &mut Settings) -> CleanReport {
         }
         if c.id == "recycle" {
             let sz = recycle_size();
-            if empty_recycle() {
+            if sz == 0 {
+                notes.push("Recycle Bin: already empty".into());
+            } else if empty_recycle() {
                 freed += sz;
                 notes.push(format!("Recycle Bin: {}", fmt(sz)));
             } else {
@@ -828,37 +1113,49 @@ fn do_clean(cats: &[Cat], s: &mut Settings) -> CleanReport {
         if c.id == "ram" {
             let sz = standby_bytes();
             if purge_standby() {
-                freed += sz;
-                notes.push(format!("Standby memory released: {}", fmt(sz)));
+                // RAM released is not disk space freed: never add it to
+                // Freed / freed-so-far, or the report inflates by GBs.
+                notes.push(format!("Standby memory released: {} (RAM, not disk)", fmt(sz)));
             } else {
                 notes.push("Standby memory: needs administrator rights, skipped".into());
             }
             continue;
         }
-        if c.id == "privacy" {
-            clear_explorer_history();
-        }
         let files = files_for(&c.id, s);
         let (mut cf, mut cs, mut cn) = (0u64, 0u64, 0u32);
-        for f in &files {
+        for (f, len) in &files {
             if CANCEL.load(Ordering::Relaxed) {
                 break;
             }
-            let len = fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-            // Clear read-only so cache files can go; locked files fail here
-            // and are reported as skipped, never as freed.
-            if let Ok(md) = fs::metadata(f) {
-                let mut perm = md.permissions();
-                perm.set_readonly(false);
-                let _ = fs::set_permissions(f, perm);
-            }
-            match fs::remove_file(f) {
-                Ok(_) => cf += len,
-                Err(_) => {
-                    cs += len;
-                    cn += 1;
+            // Try first (fast path, no extra stat/chmod per file); only a
+            // failure pays for clearing read-only and one retry. Locked
+            // files still fail and are reported skipped, never freed.
+            let removed = fs::remove_file(f).is_ok() || {
+                if let Ok(md) = fs::metadata(f) {
+                    let mut perm = md.permissions();
+                    perm.set_readonly(false);
+                    let _ = fs::set_permissions(f, perm);
                 }
+                fs::remove_file(f).is_ok()
+            };
+            if removed {
+                cf += len;
+            } else {
+                cs += len;
+                cn += 1;
             }
+        }
+        // Tidy empty subfolders left behind in this category's roots.
+        if matches!(c.id.as_str(), "temp" | "logs" | "wu" | "winold" | "dumps" | "dx" | "delivery" | "browser") {
+            for root in paths_for(&c.id, s) {
+                prune_empty_dirs(&root, 0);
+            }
+        }
+        if c.id == "privacy" {
+            // AFTER the .lnk/jump-list files are gone: clearing history
+            // first let Explorer rebuild Recent from its cache/registry
+            // and under-counted freed bytes.
+            clear_explorer_history();
         }
         freed += cf;
         skipped += cs;
@@ -870,10 +1167,24 @@ fn do_clean(cats: &[Cat], s: &mut Settings) -> CleanReport {
             if cn > 0 { format!(" · skipped {} locked ({})", cn, fmt(cs)) } else { String::new() }
         ));
     }
+    // Recent / sidebar clearing must work from Deep Clean too: if the
+    // Privacy Traces toggle is on but this run had no privacy category
+    // (Deep), still clear Explorer history once at the end.
+    let privacy_on = s.toggles.get("privacy").copied().unwrap_or(true);
+    if privacy_on && !cats.iter().any(|c| c.id == "privacy") && !CANCEL.load(Ordering::Relaxed) {
+        clear_explorer_history();
+        notes.push("Privacy Traces: Recent & unpinned Quick Access cleared".into());
+    }
+    invalidate_scan_cache();
     let cancelled = CANCEL.load(Ordering::Relaxed);
-    s.last_clean = last_clean_stamp();
-    s.freed_total += freed;
-    save_settings(s);
+    // Merge into freshly loaded settings so toggle/schedule changes
+    // made while the clean ran are not overwritten by stale state.
+    let mut fresh = load_settings();
+    fresh.last_clean = last_clean_stamp();
+    fresh.freed_total += freed;
+    save_settings(&fresh);
+    s.last_clean = fresh.last_clean;
+    s.freed_total = fresh.freed_total;
     log(&format!(
         "Clean freed={} skipped={} files={} cancelled={} | {}",
         freed,
@@ -913,6 +1224,10 @@ pub struct FileItem {
     pub path: String,
     pub size: u64,
     pub extra: String,
+    /// Duplicate group identity (content hash); empty for other scans.
+    /// Grouping by name+size alone merged different files that happened
+    /// to share a name and size into one fake duplicate group.
+    pub group: String,
 }
 fn user_roots() -> Vec<PathBuf> {
     ["Downloads", "Documents", "Desktop", "Pictures", "Videos"]
@@ -927,6 +1242,7 @@ fn item(p: &Path, size: u64, extra: String) -> FileItem {
         path: p.to_string_lossy().into_owned(),
         size,
         extra,
+        group: String::new(),
     }
 }
 /// Every fixed and removable drive root (C:\, D:\, E:\, ...). Network and
@@ -1043,6 +1359,23 @@ fn scan_files(roots: &[PathBuf], min_size: u64, visit: &mut dyn FnMut(PathBuf, u
 }
 
 fn large_files_from(roots: &[PathBuf]) -> Vec<FileItem> {
+    // One thread per drive root: drives scan at the same time.
+    if roots.len() > 1 {
+        let mut all: Vec<FileItem> = std::thread::scope(|scope| {
+            let handles: Vec<_> = roots
+                .iter()
+                .map(|r| scope.spawn(move || large_files_from(std::slice::from_ref(r))))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .flatten()
+                .collect()
+        });
+        all.sort_by(|a, b| b.size.cmp(&a.size));
+        all.truncate(100);
+        return all;
+    }
     let mut list: Vec<FileItem> = Vec::new();
     scan_files(roots, 1 << 30, &mut |f, size| {
         let ext = f
@@ -1101,14 +1434,79 @@ fn full_hash(f: &Path) -> Option<String> {
     Some(format!("{:x}", hasher.finalize()))
 }
 
+/// Hash many files across CPU threads (chunked scoped threads), keeping
+/// cancel responsive inside full_hash. Order of results is not kept.
+fn parallel_hash(
+    files: Vec<PathBuf>,
+    f: &(dyn Fn(&Path) -> Option<String> + Sync),
+) -> Vec<(PathBuf, String)> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    if files.len() < 8 || threads < 2 {
+        return files
+            .into_iter()
+            .filter_map(|p| f(&p).map(|h| (p, h)))
+            .collect();
+    }
+    let chunk = files.len().div_ceil(threads);
+    let chunks: Vec<Vec<PathBuf>> = files.chunks(chunk).map(|c| c.to_vec()).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .filter_map(|p| f(&p).map(|h| (p, h)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .flatten()
+            .collect()
+    })
+}
+
 fn duplicate_files_from(roots: &[PathBuf]) -> Vec<FileItem> {
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    scan_files(roots, 1 << 20, &mut |f, size| {
-        by_size.entry(size).or_default().push(f);
-    });
+    if roots.len() > 1 {
+        // One thread per drive root, merged by size afterwards.
+        let per_root: Vec<Vec<(PathBuf, u64)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = roots
+                .iter()
+                .map(|r| {
+                    scope.spawn(move || {
+                        let mut v = Vec::new();
+                        scan_files(std::slice::from_ref(r), 1 << 20, &mut |f, size| {
+                            v.push((f, size))
+                        });
+                        v
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        for v in per_root {
+            for (f, size) in v {
+                by_size.entry(size).or_default().push(f);
+            }
+        }
+    } else {
+        scan_files(roots, 1 << 20, &mut |f, size| {
+            by_size.entry(size).or_default().push(f);
+        });
+    }
     // Confirmed duplicate groups: (file size, copies). Exact content match
     // only — size, then partial hash, then full SHA-256 must all agree.
-    let mut groups: Vec<(u64, Vec<PathBuf>)> = Vec::new();
+    let mut groups: Vec<(u64, String, Vec<PathBuf>)> = Vec::new();
     for (size, group) in by_size.into_iter().filter(|(_, g)| g.len() > 1) {
         if CANCEL.load(Ordering::Relaxed) {
             break;
@@ -1124,29 +1522,29 @@ fn duplicate_files_from(roots: &[PathBuf]) -> Vec<FileItem> {
                 break;
             }
             let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
-            for f in group {
-                if let Some(h) = full_hash(&f) {
-                    by_hash.entry(h).or_default().push(f);
-                }
+            for (f, h) in parallel_hash(group, &full_hash) {
+                by_hash.entry(h).or_default().push(f);
             }
-            for (_, copies) in by_hash.into_iter().filter(|(_, g)| g.len() > 1) {
-                groups.push((size, copies));
+            for (hash, copies) in by_hash.into_iter().filter(|(_, g)| g.len() > 1) {
+                groups.push((size, hash, copies));
             }
         }
     }
     // Biggest wasted space first; whole groups only, never split a group
     // across the row cap.
-    groups.sort_by_key(|(size, copies)| {
+    groups.sort_by_key(|(size, _, copies)| {
         std::cmp::Reverse(size.saturating_mul((copies.len() - 1) as u64))
     });
     let mut list = Vec::new();
-    for (size, copies) in groups {
+    for (size, hash, copies) in groups {
         if list.len() >= 500 {
             break;
         }
         let n = copies.len();
-        for f in copies.into_iter().take(1000) {
-            list.push(item(&f, size, format!("{} copies", n)));
+        for f in copies.into_iter().take(100) { // display cap; count stays in extra
+            let mut it = item(&f, size, format!("{} copies", n));
+            it.group = hash.clone();
+            list.push(it);
         }
     }
     list
@@ -1161,6 +1559,9 @@ fn leftovers() -> Vec<FileItem> {
     CANCEL.store(false, Ordering::Relaxed);
     let mut list = Vec::new();
     for r in user_roots() {
+        if CANCEL.load(Ordering::Relaxed) {
+            break;
+        }
         let mut dirs = Vec::new();
         safe_dirs(&r, 4, &mut dirs);
         for d in dirs {
@@ -1168,7 +1569,7 @@ fn leftovers() -> Vec<FileItem> {
                 list.push(item(&d, 0, "Empty folder".into()));
             }
         }
-        for f in all_files(&r) {
+        for (f, _) in all_files(&r) {
             let is_installer = f
                 .extension()
                 .map(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("msi"))
@@ -1194,13 +1595,29 @@ fn leftovers() -> Vec<FileItem> {
 
 // ---------------------------------------------------------------- schedule
 fn apply_schedule(s: &Settings) {
+    // Every toggle press used to respawn schtasks (console flash + lag),
+    // even when the schedule itself had not changed. Only re-apply when
+    // a schedule field actually differs from the last applied set.
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let sig = format!(
+        "{}|{}|{}|{}|{}",
+        s.schedule, s.repeat, s.day, s.time, s.runs
+    );
+    if let Ok(last) = LAST.lock() {
+        if last.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+    }
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("schtasks");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
     let result = if !s.schedule {
-        Command::new("schtasks")
-            .args(["/Delete", "/TN", "WinSweepBuddy", "/F"])
-            .output()
+        cmd.args(["/Delete", "/TN", "WinSweepBuddy", "/F"]).output()
     } else {
         let t = to_24h(&s.time);
         let tr = format!("\"{}\" --scheduled-clean", exe);
@@ -1217,12 +1634,22 @@ fn apply_schedule(s: &Settings) {
         if s.repeat == "Daily" {
             args.extend(["/SC".into(), "DAILY".into()]);
         } else {
-            args.extend(["/SC".into(), "WEEKLY".into(), "/D".into(), s.day.to_uppercase()]);
+            let day = match s.day.as_str() {
+                "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" => s.day.to_uppercase(),
+                _ => "SUN".into(),
+            };
+            args.extend(["/SC".into(), "WEEKLY".into(), "/D".into(), day]);
         }
-        Command::new("schtasks").args(&args).output()
+        cmd.args(&args).output()
     };
     match result {
-        Ok(o) if o.status.success() => log("Schedule applied"),
+        Ok(o) if o.status.success() => {
+            // Cache only on success, so a failed apply retries next save.
+            if let Ok(mut last) = LAST.lock() {
+                *last = Some(sig);
+            }
+            log("Schedule applied")
+        }
         Ok(o) => log(&format!(
             "Schedule error: {}",
             String::from_utf8_lossy(&o.stderr).trim()
@@ -1397,94 +1824,286 @@ fn open_log() {
 fn log_path() -> String {
     log_file().to_string_lossy().into_owned()
 }
+/// The licence file itself, embedded from the repo LICENSE so the
+/// download can never drift from the published licence text.
+const LICENCE_TEXT: &str = include_str!("../../LICENSE");
+
+fn save_licence_to(dir: &Path) -> Result<PathBuf, String> {
+    let _ = fs::create_dir_all(dir);
+    for n in 0..100 {
+        let name = if n == 0 {
+            "WinSweepBuddy-LICENSE.txt".to_string()
+        } else {
+            format!("WinSweepBuddy-LICENSE ({}).txt", n)
+        };
+        let path = dir.join(name);
+        if path.exists() {
+            // Same licence already there: hand back that file, no dupes.
+            if fs::read_to_string(&path).map(|t| t == LICENCE_TEXT).unwrap_or(false) {
+                return Ok(path);
+            }
+            continue;
+        }
+        fs::write(&path, LICENCE_TEXT).map_err(|e| e.to_string())?;
+        return Ok(path);
+    }
+    Err("Could not save the licence file".into())
+}
+
+/// Real Downloads folder, honouring OneDrive / user redirection
+/// (home\\Downloads is wrong when the folder was moved).
+#[cfg(windows)]
+fn downloads_dir() -> PathBuf {
+    unsafe {
+        // FOLDERID_Downloads {374DE290-123F-4565-9164-39C4925E467B}
+        let id = win::Guid {
+            d1: 0x374de290,
+            d2: 0x123f,
+            d3: 0x4565,
+            d4: [0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b],
+        };
+        let mut ptr: *mut u16 = std::ptr::null_mut();
+        if win::SHGetKnownFolderPath(&id, 0, 0, &mut ptr) >= 0 && !ptr.is_null() {
+            let mut len = 0;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            win::CoTaskMemFree(ptr as *mut u8);
+            if !s.is_empty() {
+                return PathBuf::from(s);
+            }
+        }
+    }
+    home().join("Downloads")
+}
+#[cfg(not(windows))]
+fn downloads_dir() -> PathBuf {
+    home().join("Downloads")
+}
+
+#[tauri::command]
+fn save_licence() -> Result<String, String> {
+    let downloads = downloads_dir();
+    let dir = if downloads.is_dir() { downloads } else { home() };
+    let path = save_licence_to(&dir)?;
+    log(&format!("Licence saved to {}", path.display()));
+    Ok(path.to_string_lossy().into_owned())
+}
+
 #[tauri::command]
 fn ui_ready() {
     log("Started OK");
 }
 
 
-/// Kill the Windows accent-coloured native frame for good. `decorations:
-/// false` + `shadow: false` alone was not enough on the user's PC: pressing
-/// any toggle (focus change) made DWM repaint an orange accent border and
-/// native caption buttons over the app. So at the Win32 level: no caption /
-/// thick frame / border / system-menu styles, and DWM border + caption
-/// colours set to NONE so the accent colour can never be drawn. Re-applied
-/// on every focus gain in case anything restores the styles.
+/// Kill the Windows accent-coloured native frame for good.
+///
+/// Root cause, round 2: the first fix stripped frame styles but then
+/// RE-applied strip + DwmExtendFrameIntoClientArea + SetWindowPos(
+/// SWP_FRAMECHANGED) on every Focused(true) — i.e. on every toggle
+/// click. Each re-apply forced DWM to recalculate/repaint the
+/// non-client area, which is exactly the orange native caption/ghost
+/// frame flashing in and out over the app on his PC. Tao also restores
+/// WS_MINIMIZEBOX-style bits around focus/minimise state changes.
+///
+/// Strongest correct fix, layered:
+///  1. Window starts hidden (tauri.conf visible:false); frame is
+///     stripped and the WndProc subclassed BEFORE first show, so a
+///     native frame is never painted at all.
+///  2. Style forced to WS_POPUP-only (no WS_CAPTION/THICKFRAME/BORDER/
+///     DLGFRAME/SYSMENU/min/max boxes), ex-style gains WS_EX_APPWINDOW
+///     (taskbar button kept) and loses every edge style.
+///  3. Subclassed WndProc: WM_NCCALCSIZE returns 0 (client = whole
+///     window, no non-client area exists to paint), WM_NCPAINT /
+///     WM_NCUAHDRAWCAPTION / WM_NCUAHDRAWFRAME swallowed,
+///     WM_NCACTIVATE returns TRUE without repaint, WM_NCHITTEST
+///     always HTCLIENT (fixed size, custom drag), WM_STYLECHANGING
+///     strips frame bits tao tries to restore.
+///  4. DWM: NC rendering disabled, NC paint off, border/caption/text
+///     colours NONE (orange accent can never draw), square corners,
+///     zero glass margins — applied ONCE.
+///  5. No re-strip on focus/resize/move any more (that was the flash);
+///     SetWindowPos(FRAMECHANGED) only if a style actually changed.
+///  6. WebView2 child windows get border styles stripped once too.
+#[allow(dead_code)]
+const FRAME_STYLES: isize = 0x00C0_0000 // WS_CAPTION
+    | 0x0004_0000 // WS_THICKFRAME
+    | 0x0080_0000 // WS_BORDER
+    | 0x0040_0000 // WS_DLGFRAME
+    | 0x0008_0000 // WS_SYSMENU
+    | 0x0001_0000 // WS_MAXIMIZEBOX
+    | 0x0002_0000; // WS_MINIMIZEBOX (custom minus button minimises)
+#[allow(dead_code)]
+const FRAME_EXSTYLES: isize = 0x0000_0100 // WS_EX_WINDOWEDGE
+    | 0x0000_0200 // WS_EX_CLIENTEDGE
+    | 0x0000_0001 // WS_EX_DLGMODALFRAME
+    | 0x0002_0000; // WS_EX_STATICEDGE
+
+#[allow(dead_code)]
+fn frameless_style(style: isize) -> isize {
+    // WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, keeping WS_VISIBLE /
+    // WS_MINIMIZE state bits tao manages; every frame bit removed.
+    (style & !FRAME_STYLES) | 0x8000_0000u32 as i32 as isize | 0x0400_0000 | 0x0200_0000
+}
+#[allow(dead_code)]
+fn frameless_exstyle(exstyle: isize) -> isize {
+    // WS_EX_APPWINDOW keeps the taskbar button for a WS_POPUP window.
+    (exstyle & !FRAME_EXSTYLES) | 0x0004_0000
+}
+
+#[cfg(windows)]
+static ORIGINAL_WNDPROC: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(windows)]
+extern "system" fn frameless_wndproc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    const WM_NCCALCSIZE: u32 = 0x0083;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const WM_NCPAINT: u32 = 0x0085;
+    const WM_NCACTIVATE: u32 = 0x0086;
+    const WM_STYLECHANGING: u32 = 0x007C;
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+    const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+    match msg {
+        // Client area = whole window: no caption/border exists.
+        WM_NCCALCSIZE => return 0,
+        // Never paint non-client area / themed caption / frame.
+        WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return 0,
+        // Activation must not repaint a caption.
+        WM_NCACTIVATE => return 1,
+        // Fixed-size window, custom titlebar drag: everything is client.
+        WM_NCHITTEST => return 1, // HTCLIENT
+        WM_STYLECHANGING => {
+            // STYLESTRUCT { styleOld, styleNew } — strip frame bits from
+            // any style tao/DWM tries to restore, before it applies.
+            if lparam != 0 {
+                unsafe {
+                    let style_new = (lparam as *mut isize).add(1);
+                    *style_new = if wparam as i32 == -16 {
+                        frameless_style(*style_new)
+                    } else {
+                        frameless_exstyle(*style_new)
+                    };
+                }
+            }
+        }
+        _ => {}
+    }
+    let original = ORIGINAL_WNDPROC.load(Ordering::Relaxed);
+    unsafe {
+        if original != 0 {
+            win::CallWindowProcW(original, hwnd, msg, wparam, lparam)
+        } else {
+            win::DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+#[cfg(windows)]
+extern "system" fn strip_child_frame(hwnd: isize, _lparam: isize) -> i32 {
+    unsafe {
+        let style = win::GetWindowLongPtrW(hwnd, -16);
+        let stripped = style & !FRAME_STYLES;
+        if stripped != style {
+            win::SetWindowLongPtrW(hwnd, -16, stripped);
+        }
+        let exstyle = win::GetWindowLongPtrW(hwnd, -20);
+        let stripped_ex = exstyle & !FRAME_EXSTYLES;
+        if stripped_ex != exstyle {
+            win::SetWindowLongPtrW(hwnd, -20, stripped_ex);
+        }
+    }
+    1 // continue enumerating
+}
+
 #[cfg(windows)]
 fn strip_native_frame(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
     unsafe {
-        const GWL_STYLE: i32 = -16;
-        const GWL_EXSTYLE: i32 = -20;
-        // Every style that can make Windows draw a native caption/border.
-        const FRAME_STYLES: isize = 0x00C0_0000 // WS_CAPTION
-            | 0x0004_0000 // WS_THICKFRAME
-            | 0x0080_0000 // WS_BORDER
-            | 0x0040_0000 // WS_DLGFRAME
-            | 0x0008_0000 // WS_SYSMENU
-            | 0x0001_0000 // WS_MAXIMIZEBOX
-            | 0x0002_0000; // WS_MINIMIZEBOX (custom minus button minimises)
-        const FRAME_EXSTYLES: isize = 0x0000_0100 // WS_EX_WINDOWEDGE
-            | 0x0000_0200 // WS_EX_CLIENTEDGE
-            | 0x0000_0001 // WS_EX_DLGMODALFRAME
-            | 0x0002_0000; // WS_EX_STATICEDGE
-        let style = win::GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let stripped = style & !FRAME_STYLES;
+        let style = win::GetWindowLongPtrW(hwnd, -16);
+        let stripped = frameless_style(style);
+        let exstyle = win::GetWindowLongPtrW(hwnd, -20);
+        let stripped_ex = frameless_exstyle(exstyle);
+        let changed = stripped != style || stripped_ex != exstyle;
         if stripped != style {
-            win::SetWindowLongPtrW(hwnd, GWL_STYLE, stripped);
+            win::SetWindowLongPtrW(hwnd, -16, stripped);
         }
-        let exstyle = win::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let stripped_ex = exstyle & !FRAME_EXSTYLES;
         if stripped_ex != exstyle {
-            win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, stripped_ex);
+            win::SetWindowLongPtrW(hwnd, -20, stripped_ex);
         }
-        // DWM: no non-client rendering at all, no NC paint, square corners,
-        // and border/caption/text colours NONE so the user's orange accent
-        // colour can never be drawn around/above the app.
-        // DWMWA_NCRENDERING_POLICY=2 (DISABLED=1), DWMWA_ALLOW_NCPAINT=4,
-        // DWMWA_WINDOW_CORNER_PREFERENCE=33 (DONOTROUND=1),
-        // DWMWA_BORDER_COLOR=34, CAPTION_COLOR=35, TEXT_COLOR=36.
-        for (attr, value) in [
-            (2u32, 1u32),
-            (4, 0),
-            (33, 1),
-            (34, 0xFFFF_FFFE),
-            (35, 0xFFFF_FFFE),
-            (36, 0xFFFF_FFFE),
-        ] {
-            win::DwmSetWindowAttribute(
-                hwnd,
-                attr,
-                &value as *const u32 as *const core::ffi::c_void,
-                4,
-            );
+        // Subclass once: from here the WndProc itself refuses every
+        // non-client paint/calc and any frame-style restoration.
+        if ORIGINAL_WNDPROC.load(Ordering::Relaxed) == 0 {
+            let prev = win::SetWindowLongPtrW(hwnd, -4, frameless_wndproc as *const () as isize);
+            if prev != 0 {
+                ORIGINAL_WNDPROC.store(prev, Ordering::Relaxed);
+            }
         }
-        // Undo any DWM frame extension (sheet-of-glass) tao may have set
-        // for the undecorated shadow: zero margins = no glass frame.
-        let zero = win::Margins { left: 0, right: 0, top: 0, bottom: 0 };
-        win::DwmExtendFrameIntoClientArea(hwnd, &zero);
-        // SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED
-        win::SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
-        static LOGGED: AtomicBool = AtomicBool::new(false);
-        if !LOGGED.swap(true, Ordering::Relaxed) {
+        // DWM attributes once only — re-applying them on focus was part
+        // of the orange flash.
+        static DWM_DONE: AtomicBool = AtomicBool::new(false);
+        if !DWM_DONE.swap(true, Ordering::Relaxed) {
+            // DWMWA_NCRENDERING_POLICY=2 (DISABLED=1), ALLOW_NCPAINT=4,
+            // WINDOW_CORNER_PREFERENCE=33 (DONOTROUND=1),
+            // BORDER_COLOR=34, CAPTION_COLOR=35, TEXT_COLOR=36 (NONE).
+            for (attr, value) in [
+                (2u32, 1u32),
+                (4, 0),
+                (33, 1),
+                (34, 0xFFFF_FFFE),
+                (35, 0xFFFF_FFFE),
+                (36, 0xFFFF_FFFE),
+            ] {
+                win::DwmSetWindowAttribute(
+                    hwnd,
+                    attr,
+                    &value as *const u32 as *const core::ffi::c_void,
+                    4,
+                );
+            }
+            let zero = win::Margins { left: 0, right: 0, top: 0, bottom: 0 };
+            win::DwmExtendFrameIntoClientArea(hwnd, &zero);
+            // WebView2 child windows: no border styles there either.
+            win::EnumChildWindows(hwnd, strip_child_frame as *const () as isize, 0);
             log(&format!(
-                "Native frame stripped: style {:#010x}->{:#010x} exstyle {:#010x}->{:#010x}",
-                style as u32, stripped as u32, exstyle as u32, stripped_ex as u32
+                "Frameless window: style {:#010x}->{:#010x} exstyle {:#010x}->{:#010x} subclassed={}",
+                style as u32,
+                stripped as u32,
+                exstyle as u32,
+                stripped_ex as u32,
+                ORIGINAL_WNDPROC.load(Ordering::Relaxed) != 0
             ));
+        }
+        if changed {
+            // SWP_NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED — only
+            // when a style really changed, never on plain focus clicks.
+            win::SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
         }
     }
 }
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn strip_native_frame(_hwnd: isize) {}
 
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--scheduled-clean") {
-        // Headless scheduled run: uses exactly the toggles left ON.
+        // Headless scheduled run: toggles left ON, except Windows.old —
+        // deleting the previous Windows always needs the in-app Careful
+        // double-press confirm, never a silent scheduled run.
         let mut s = load_settings();
-        let cats = if s.runs == "Deep Scan" { deep_cats() } else { quick_cats() };
+        let cats: Vec<Cat> = if s.runs == "Deep Scan" { deep_cats() } else { quick_cats() }
+            .into_iter()
+            .filter(|c| c.id != "winold")
+            .collect();
         let report = do_clean(&cats, &mut s);
         log(&format!("Scheduled clean freed={} skipped={}", report.freed, report.skipped));
         return;
@@ -1492,34 +2111,26 @@ pub fn run() {
     let smoke = args.iter().any(|a| a == "--smoke-ui");
     log("Program start");
     tauri::Builder::default()
-        .on_window_event(|window, event| {
-            // Re-strip on every event that can make tao/DWM restore the
-            // native frame: focus gain (toggle press), resize, move,
-            // theme/accent change, DPI change.
-            let restrip = matches!(
-                event,
-                tauri::WindowEvent::Focused(true)
-                    | tauri::WindowEvent::Resized(_)
-                    | tauri::WindowEvent::Moved(_)
-                    | tauri::WindowEvent::ThemeChanged(_)
-                    | tauri::WindowEvent::ScaleFactorChanged { .. }
-            );
-            if restrip {
-                #[cfg(windows)]
-                if let Ok(hwnd) = window.hwnd() {
-                    strip_native_frame(hwnd.0 as isize);
-                }
-            }
+        .on_window_event(|_window, _event| {
+            // Deliberately NO re-strip on focus/resize/move: re-applying
+            // frame changes on every toggle click was itself flashing
+            // the orange native frame. The subclassed WndProc refuses
+            // non-client paint and frame-style restoration permanently.
         })
         .setup(move |app| {
             log("Window created");
-            #[cfg(windows)]
             {
                 use tauri::Manager;
                 if let Some(w) = app.get_webview_window("main") {
+                    // Window starts hidden (visible:false): strip +
+                    // subclass BEFORE first show so a native frame is
+                    // never painted, then reveal.
+                    #[cfg(windows)]
                     if let Ok(hwnd) = w.hwnd() {
                         strip_native_frame(hwnd.0 as isize);
                     }
+                    let _ = w.show();
+                    let _ = w.set_focus();
                 }
             }
             if smoke {
@@ -1544,6 +2155,7 @@ pub fn run() {
             open_path,
             open_log,
             log_path,
+            save_licence,
             ui_ready
         ])
         .run(tauri::generate_context!())
@@ -1600,9 +2212,59 @@ mod tests {
             .collect();
         assert!(got.contains(&"Screenshot.lnk".to_string()));
         assert!(got.iter().any(|n| n.starts_with("5f7b5f1e")));
-        assert!(got.iter().any(|n| n.ends_with("customDestinations-ms")));
+        // Pinned jump-list items live in CustomDestinations: kept.
+        assert!(!got.iter().any(|n| n.ends_with("customDestinations-ms")));
         assert!(!got.iter().any(|n| n.starts_with("f01b4d95"))); // pins kept
         assert!(!got.contains(&"notes.txt".to_string())); // originals kept
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn privacy_hides_recent_frequent_and_cloud() {
+        // Recent + frequent (unpinned Quick Access) + cloud Activity
+        // must ALL be hidden, or Explorer keeps showing cached rows.
+        let names: Vec<&str> = PRIVACY_HIDE_VALUES.iter().map(|(_, n, _)| *n).collect();
+        assert_eq!(
+            names,
+            vec!["ShowRecent", "ShowFrequent", "ShowCloudFilesInQuickAccess"]
+        );
+        assert!(PRIVACY_HIDE_VALUES.iter().all(|(_, _, v)| *v == 0));
+        // History trees that rebuild Recent/sidebar rows are cleared.
+        for k in ["RecentDocs", "UserAssist", "FeatureUsage", "OpenSavePidlMRU"] {
+            assert!(
+                PRIVACY_DELETE_KEYS.iter().any(|x| x.ends_with(k)),
+                "missing {}",
+                k
+            );
+        }
+    }
+    #[test]
+    fn frameless_style_has_no_native_frame() {
+        // WS_OVERLAPPEDWINDOW | WS_VISIBLE in, WS_POPUP-only out: no
+        // caption/border/sysmenu/min/max bits for DWM to paint orange.
+        let overlapped = 0x00CF_0000isize | 0x1000_0000;
+        let out = frameless_style(overlapped) as u32;
+        assert_eq!(out & 0x00C0_0000, 0); // WS_CAPTION
+        assert_eq!(out & 0x0004_0000, 0); // WS_THICKFRAME
+        assert_eq!(out & 0x0008_0000, 0); // WS_SYSMENU
+        assert_eq!(out & 0x0003_0000, 0); // min/max boxes
+        assert_ne!(out & 0x8000_0000, 0); // WS_POPUP
+        assert_ne!(out & 0x1000_0000, 0); // WS_VISIBLE kept
+        let ex = frameless_exstyle(0x0000_0301) as u32;
+        assert_eq!(ex & 0x0000_0301, 0); // edge styles gone
+        assert_ne!(ex & 0x0004_0000, 0); // WS_EX_APPWINDOW (taskbar)
+    }
+    #[test]
+    fn licence_download_saves_exact_text_once() {
+        let base = std::env::temp_dir().join(format!("wsb-licence-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let first = save_licence_to(&base).unwrap();
+        assert_eq!(first.file_name().unwrap(), "WinSweepBuddy-LICENSE.txt");
+        let text = fs::read_to_string(&first).unwrap();
+        assert!(text.contains("Copyright (c) 2026 Muhammad Nabin"));
+        assert!(text.contains("may not claim credit"));
+        assert!(text.contains("reverse engineer"));
+        // Second click returns the same file, no duplicate pile-up.
+        assert_eq!(save_licence_to(&base).unwrap(), first);
         let _ = fs::remove_dir_all(&base);
     }
     #[test]
@@ -1678,6 +2340,30 @@ mod tests {
         let got = large_files_from(&roots);
         let names: Vec<&str> = got.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["backup.iso", "game.pak"]); // biggest first
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn temp_path_must_look_like_temp() {
+        // A redirected TEMP must never turn Documents/drive-root into a
+        // recursive delete target.
+        assert!(is_safe_temp_path(Path::new(r"C:\Users\Nabin\AppData\Local\Temp")));
+        assert!(is_safe_temp_path(Path::new(r"C:\Windows\Temp")));
+        assert!(is_safe_temp_path(Path::new(r"D:\Scratch\tmp")));
+        assert!(!is_safe_temp_path(Path::new(r"C:\Users\Nabin\Documents")));
+        assert!(!is_safe_temp_path(Path::new(r"C:\")));
+        assert!(!is_safe_temp_path(Path::new(r"E:\OSINT Vault")));
+    }
+    #[test]
+    fn prune_removes_only_empty_subfolders() {
+        let base = std::env::temp_dir().join(format!("wsb-prune-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("a").join("b")).unwrap();
+        fs::create_dir_all(base.join("keep")).unwrap();
+        fs::write(base.join("keep").join("f.txt"), b"x").unwrap();
+        prune_empty_dirs(&base, 0);
+        assert!(base.is_dir()); // root stays
+        assert!(!base.join("a").exists()); // empty chain gone
+        assert!(base.join("keep").join("f.txt").exists()); // files untouched
         let _ = fs::remove_dir_all(&base);
     }
     #[test]
