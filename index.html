@@ -2554,8 +2554,15 @@
      which is ONE fixed size on every page — 1240x720, the Dashboard size.
      Settings / Large / Duplicate no longer shrink it; their content
      stretches to fit the same window (rules at the end of this layer). */
-  @font-face{font-family:"Handjet";src:url("assets/Handjet.ttf") format("truetype");font-weight:400 700}
-  @font-face{font-family:"Pixelify Sans";src:url("assets/PixelifySans.ttf") format("truetype");font-weight:500 700}
+  /* Real faces only: Handjet.ttf is static Regular (400) and
+     Handjet-Bold.ttf static Bold (700) — declaring one file as
+     400-700 made Chromium fake-bold the dot-matrix glyphs, which
+     collapsed a dot row into a dark line through heading letters
+     at 18-20px. Pixelify is static Medium (500). */
+  @font-face{font-family:"Handjet";src:url("assets/Handjet.ttf") format("truetype");font-weight:400 500}
+  @font-face{font-family:"Handjet";src:url("assets/Handjet-Bold.ttf") format("truetype");font-weight:600 700}
+  @font-face{font-family:"Pixelify Sans";src:url("assets/PixelifySans.ttf") format("truetype");font-weight:500}
+  html{font-synthesis-weight:none}
   html,body{height:100%;overflow:hidden}
   body{padding:0}
   .window,.window.wide,.window.settings-view,.window.minimized{width:100vw;height:100vh}
