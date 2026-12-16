@@ -725,7 +725,7 @@ export async function initBridge() {
       popup(t().cancelled, t().cancelled, { warn: true });
     }
   });
-  intercept("minBtn", () => { getCurrentWindow().minimize().catch(() => {}); });
+  intercept("minBtn", () => { getCurrentWindow().hide().catch(() => {}); }); // minus = hide to tray
   intercept("closeBtn", () => { getCurrentWindow().close().catch(() => {}); });
   const titlebar = $("#titlebar");
   titlebar?.addEventListener("pointerdown", (e) => {

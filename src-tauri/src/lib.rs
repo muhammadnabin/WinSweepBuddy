@@ -2268,7 +2268,22 @@ pub fn run() {
     let smoke = args.iter().any(|a| a == "--smoke-ui");
     log("Program start");
     tauri::Builder::default()
-        .on_window_event(|_window, _event| {
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // Second launch restores the tray-hidden window.
+            use tauri::Manager;
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .on_window_event(|window, event| {
+            // Native minimize (Win+Down etc.) also goes to tray.
+            if let tauri::WindowEvent::Resized(_) = event {
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.hide();
+                }
+            }
             // Deliberately NO re-strip on focus/resize/move: re-applying
             // frame changes on every toggle click was itself flashing
             // the orange native frame. The subclassed WndProc refuses
@@ -2289,6 +2304,53 @@ pub fn run() {
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
+            }
+            // System tray: minus hides here (off taskbar, app stays
+            // running); tray click / Open restores; Quit and the
+            // window cross fully exit.
+            {
+                use tauri::menu::{Menu, MenuItem};
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+                let open = MenuItem::with_id(app, "open", "Open Win Sweep Buddy", true, None::<&str>)?;
+                let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&open, &quit])?;
+                let mut tray = TrayIconBuilder::with_id("main-tray")
+                    .tooltip("Win Sweep Buddy")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| {
+                        use tauri::Manager;
+                        match event.id.as_ref() {
+                            "open" => {
+                                if let Some(w) = app.get_webview_window("main") {
+                                    let _ = w.unminimize();
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                            }
+                            "quit" => app.exit(0),
+                            _ => {}
+                        }
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            use tauri::Manager;
+                            if let Some(w) = tray.app_handle().get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
+                let _ = tray.build(app)?;
             }
             if smoke {
                 std::thread::spawn(|| {
