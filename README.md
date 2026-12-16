@@ -23,13 +23,14 @@ Grab **Setup** (installer) or **Portable** (single exe, no install) from
 - **Deep Scan** — Windows Update Cache, Previous Windows (`Windows.old`,
   Careful, off by default, asks first), Crash Dumps, DirectX Shader Cache,
   Delivery Optimization, RAM / Standby Memory.
-- **Large Files & Duplicate Files** — manual review only, click any row
-  to open its Explorer location. Includes an Empty Folders & Old
-  Installers finder. Nothing is ever auto-deleted here.
+- **Large Files & Duplicate Files** — scans every folder on every fixed
+  and removable drive (protected Windows/system folders and links are
+  skipped), manual review only, click any row to open its Explorer
+  location. Includes an Empty Folders & Old Installers finder. Nothing
+  is ever auto-deleted here.
 - **Settings** — auto sweep reminder at 2 GB of junk, Daily/Weekly
   scheduled clean (Sun–Sat, analog clock picker) that runs exactly the
-  Quick/Deep toggles you selected, activity log, English/বাংলা whole-UI
-  toggle, sound effects with speaker on/off.
+  Quick/Deep toggles you selected, activity log, sound effects with speaker on/off.
 
 ## Safety first
 
@@ -42,7 +43,10 @@ Grab **Setup** (installer) or **Portable** (single exe, no install) from
   (Freed vs Skipped), never counted as freed. Cleaning can be cancelled.
 - Prefetch cleaning only removes `.pf` files older than 7 days.
 - Privacy Traces removes recent/search history shortcuts only — pinned
-  items and original files stay, no clipboard history.
+  items and original files stay, no clipboard history. It also turns
+  off Explorer Home account-based activity (OneDrive/Graph rows such
+  as Clipchamp "edited this"), which is not local history; re-enable
+  it any time in Folder Options → Privacy.
 - RAM clean releases standby memory only; apps stay open.
 - No registry cleaner, no fake speed/RAM booster claims.
 

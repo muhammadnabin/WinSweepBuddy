@@ -12,13 +12,15 @@
         "label": "main",
         "maximizable": false,
         "minHeight": 720,
-        "minWidth": 900,
+        "minWidth": 1240,
         "minimizable": true,
         "resizable": false,
         "shadow": false,
         "title": "Win Sweep Buddy",
         "transparent": false,
-        "width": 1240
+        "width": 1240,
+        "maxWidth": 1240,
+        "maxHeight": 720
       }
     ]
   },

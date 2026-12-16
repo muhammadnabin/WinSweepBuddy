@@ -2551,8 +2551,9 @@
 
   /* ==== Tauri shell adaptation (only additions; Space CSS above is verbatim) ====
      Local fonts instead of Google Fonts; the app window fills the OS window,
-     whose width the bridge resizes per page exactly like the Space design
-     (1240 Dashboard/Quick/Deep, 1000 Settings, 960 Large/Duplicate, height 720). */
+     which is ONE fixed size on every page — 1240x720, the Dashboard size.
+     Settings / Large / Duplicate no longer shrink it; their content
+     stretches to fit the same window (rules at the end of this layer). */
   @font-face{font-family:"Handjet";src:url("assets/Handjet.ttf") format("truetype");font-weight:400 700}
   @font-face{font-family:"Pixelify Sans";src:url("assets/PixelifySans.ttf") format("truetype");font-weight:500 700}
   @font-face{font-family:"Hind Siliguri";src:url("assets/HindSiliguri.ttf") format("truetype");font-weight:400 700}
@@ -2607,6 +2608,23 @@
   }
   button:focus{outline:none}
   button:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+  /* no default (accent-coloured) focus ring anywhere on mouse focus */
+  *:focus:not(:focus-visible){outline:none!important}
+  /* ==== One window size on every page (Dashboard 1240x720) ====
+     The OS window never resizes on page switch. Every view fills the
+     same main area: Settings rows, Large/Duplicate scan cards and file
+     lists stretch to the full width instead of sitting in a narrower
+     960/1000px layout, and nothing overflows or breaks. */
+  .window{transition:none}
+  .app{grid-template-columns:218px minmax(0,1fr);width:100%;min-width:0}
+  .main{min-width:0}
+  .view{width:100%;min-width:0;box-sizing:border-box}
+  #view-settings .set{width:100%;box-sizing:border-box}
+  #view-large .scan-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #view-duplicate .scan-actions{grid-template-columns:minmax(0,1fr)}
+  .scan-card,.file-section,.dup-group{min-width:0;box-sizing:border-box}
+  .file,.dup-copy{min-width:0}
+  .file .tx,.dup-copy .tx{min-width:0}
 </style>
 </head>
 <body class="wide-view">
@@ -2911,10 +2929,6 @@
               <p>Simple controls. Dark theme only, by design.</p>
             </div>
             <div class="lang-corner">
-              <span class="lang-lbl" id="langLbl">Language</span>
-              <div class="seg lang-seg" id="langSeg" role="group" aria-labelledby="langLbl">
-                <button class="on" aria-pressed="true" aria-label="English">EN</button><button aria-pressed="false" aria-label="বাংলা (Bangla)">বাংলা</button>
-              </div>
               <button type="button" class="sound-btn" id="soundBtn" aria-pressed="true" aria-label="Sound effects on. Click to turn off">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6.5 9H3v6h3.5L11 19z" fill="currentColor" stroke="none"/><path class="snd-waves" d="M14.5 9.2a4 4 0 0 1 0 5.6M17.2 6.8a7.4 7.4 0 0 1 0 10.4"/><path class="snd-slash" d="M4 4l16 16"/></svg>
               </button>

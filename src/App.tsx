@@ -6,8 +6,9 @@
 // cleaning with honest Freed/Skipped/Selected report, Large/Duplicate/
 // Leftover scans opening Explorer, persisted Settings (reminder,
 // Daily/Weekly schedule + analog-clock time, Runs, EN/বাংলা, sound), native
-// minimize/close/titlebar-drag, per-page widths (1240 Dashboard/Quick/Deep,
-// 1000 Settings, 960 Large/Duplicate, fixed 720 height).
+// minimize/close/titlebar-drag. One fixed window size on every page:
+// 1240x720 (the Dashboard size) — Settings/Large/Duplicate no longer
+// shrink the window; their content stretches to fit the same size.
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 
@@ -75,9 +76,9 @@ const DEFAULT_SETTINGS: Settings = {
 };
 const QUICK_IDS = ["recycle", "temp", "browser", "thumb", "logs", "privacy"];
 const DEEP_IDS = ["wu", "winold", "dumps", "dx", "delivery", "ram"];
-const PAGE_WIDTH: Record<string, number> = {
-  dashboard: 1240, quick: 1240, deep: 1240, settings: 1000, large: 960, duplicate: 960,
-};
+// Same window size on every page (Dashboard size); never resized per page.
+const WINDOW_WIDTH = 1240;
+const WINDOW_HEIGHT = 720;
 const GB = 1 << 30;
 const DEFAULT_ON: Record<string, boolean> = {
   recycle: false, temp: true, browser: true, thumb: true, logs: true, privacy: true,
@@ -86,6 +87,10 @@ const DEFAULT_ON: Record<string, boolean> = {
 
 let settings: Settings = { ...DEFAULT_SETTINGS };
 let scan: ScanResult | null = null;
+let lastScanAt: Date | null = null;
+let displayedHealth: number | null = null;
+let healthAnim = 0;
+const bridgeStartedAt = Date.now();
 let busy = false;
 let reminded = false;
 let winOldArmedUntil = 0;
@@ -94,7 +99,7 @@ const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = docu
   root.querySelector<E>(sel);
 const $$ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) =>
   Array.from(root.querySelectorAll<E>(sel));
-const lang = (): Lang => (settings.lang === "BN" ? "BN" : "EN");
+const lang = (): Lang => "EN"; // English only (language toggle removed)
 const t = () => T[lang()];
 
 export function fmt(b: number): string {
@@ -178,14 +183,50 @@ function paintDashboard() {
   const health = Math.max(5, Math.min(100, Math.round(
     100 - Math.min(45, (quickJunk / GB) * 6) - Math.min(25, (deepJunk / GB) * 3)
     - Math.max(0, (scan.ram_pct - 70) * 0.4))));
+  // Animate number, arc and glow together from the currently displayed
+  // value. Before, the number snapped instantly while the arc transitioned
+  // for 1.2s and --hg never moved, so after a clean the score looked
+  // glitched/out of sync. A new paint cancels the previous animation.
   const num = $("#healthNum");
   const arc = $("#ringArc") as unknown as SVGCircleElement | null;
-  if (num) num.textContent = String(health);
-  if (arc) arc.style.strokeDashoffset = String(402 * (1 - health / 100));
+  const ring = $<HTMLElement>(".ring");
   const ringLabel = $<HTMLElement>(".ring .num > span");
-  if (ringLabel) ringLabel.textContent = lang() === "BN"
-      ? (health >= 75 ? "ভালো" : health >= 50 ? "মোটামুটি" : "খারাপ")
-      : (health >= 75 ? "Good" : health >= 50 ? "Fair" : "Low");
+  if (ringLabel) ringLabel.textContent = health >= 75 ? "Good" : health >= 50 ? "Fair" : "Low";
+  const healthB = $<HTMLElement>(".ring .num b");
+  if (healthB) healthB.setAttribute("aria-label", `PC Health Score ${health} percent`);
+  const from = displayedHealth ?? Number(num?.textContent) ?? health;
+  cancelAnimationFrame(healthAnim);
+  if (arc) arc.style.transition = "none";
+  const t0 = performance.now();
+  const step = (ts: number) => {
+    const p = Math.min(1, (ts - t0) / 650);
+    const e = 1 - Math.pow(1 - p, 3);
+    const v = from + (health - from) * e;
+    displayedHealth = v;
+    if (num) num.textContent = String(Math.round(v));
+    if (arc) arc.style.strokeDashoffset = String(402 * (1 - v / 100));
+    ring?.style.setProperty("--hg", (v / 100).toFixed(3));
+    if (p < 1) healthAnim = requestAnimationFrame(step);
+    else displayedHealth = health;
+  };
+  healthAnim = requestAnimationFrame(step);
+  // The design script's mock count-up (0 -> 82 over 1.7s) keeps writing
+  // #healthNum/#ringArc after load; if a clean/scan repainted during that
+  // window the mock value would win. Repaint once after it finishes.
+  if (Date.now() - bridgeStartedAt < 2000) {
+    window.setTimeout(paintDashboard, 2050 - (Date.now() - bridgeStartedAt));
+  }
+  // Status dots follow the real values instead of staying mock-yellow.
+  const dots = $$<HTMLElement>(".health li i");
+  const dot = (i: number, warn: boolean) => {
+    if (!dots[i]) return;
+    const c = warn ? "var(--yellow)" : "var(--green)";
+    dots[i].style.background = c; dots[i].style.color = c;
+  };
+  dot(0, scan.ram_pct >= 75);
+  dot(1, quickJunk > 2 * GB);
+  dot(2, deepJunk > 5 * GB);
+  dot(3, (scan.sizes.privacy ?? 0) > 0);
   const items = $$<HTMLElement>(".health li small");
   if (items[0]) items[0].innerHTML =
     `${(scan.ram_used / GB).toFixed(1)}/${Math.round(scan.ram_total / GB)} <span class="unit">GB</span>·${scan.ram_pct}%`;
@@ -194,6 +235,11 @@ function paintDashboard() {
   if (items[3]) items[3].innerHTML = `${fmtHTML(scan.sizes.privacy ?? 0)} ${lang() === "BN" ? "পাওয়া গেছে" : "found"}`;
   const junk = $("#junkNum");
   if (junk) junk.innerHTML = fmtHTML(quickJunk);
+  const junkSub = $("#junkSub");
+  if (junkSub && lastScanAt) {
+    const time = lastScanAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    junkSub.textContent = `6 categories · scanned ${time}`;
+  }
   const stats = $$<HTMLElement>(".stats-card .stat b");
   if (stats[0]) stats[0].innerHTML = fmtHTML(scan.sizes.temp ?? 0);
   const browserStat = $("#browserStat");
@@ -265,14 +311,6 @@ function paintSettings() {
   // Click the design's own speaker button so its internal sound state syncs.
   if (soundBtn && soundBtn.classList.contains("off") === settings.sound) soundBtn.click();
   soundBtn?.setAttribute("aria-pressed", String(settings.sound));
-  const seg = $$<HTMLElement>("#langSeg button");
-  const wantBn = settings.lang === "BN";
-  const isBn = document.body.classList.contains("lang-bn");
-  if (seg.length === 2 && wantBn !== isBn) seg[wantBn ? 1 : 0].click();
-  else seg.forEach((b, i) => {
-    const on = (i === 1) === wantBn;
-    b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
-  });
 }
 function paintAll() {
   paintCats("quickList", "quickTotal", QUICK_IDS);
@@ -288,10 +326,8 @@ async function runScan(announce: boolean, silent = false) {
   const ic = btn ? $<HTMLElement>(".scan-ic", btn) : null;
   const scanIcon = ic?.innerHTML ?? "";
   if (silent) {
-    try { scan = await invoke<ScanResult>("scan"); } catch { /* keep mock */ }
+    try { scan = await invoke<ScanResult>("scan"); lastScanAt = new Date(); } catch { /* keep mock */ }
     paintAll();
-    const sub0 = $("#junkSub");
-    if (sub0) sub0.textContent = "6 categories · just scanned";
     const junk0 = QUICK_IDS.reduce((a, id) => a + catSize(id), 0);
     if (announce && settings.reminder && !reminded && junk0 > 2 * GB) {
       reminded = true;
@@ -315,12 +351,10 @@ async function runScan(announce: boolean, silent = false) {
     btn?.style.setProperty("--pnum", String(p));
     popupProgress(t().scanning, p);
   }, 90);
-  try { scan = await invoke<ScanResult>("scan"); } catch { /* keep previous */ }
+  try { scan = await invoke<ScanResult>("scan"); lastScanAt = new Date(); } catch { /* keep previous */ }
   window.clearInterval(iv);
   $("#scanline")?.classList.remove("on");
   paintAll();
-  const junkSub = $("#junkSub");
-  if (junkSub) junkSub.textContent = "6 categories · just scanned";
   const junk = QUICK_IDS.reduce((a, id) => a + catSize(id), 0);
   popup(t().scanDone, `${fmt(junk)} ${t().junkReady} · 6 ${t().categories}.`);
   if (announce && settings.reminder && !reminded && junk > 2 * GB) {
@@ -367,9 +401,18 @@ async function runClean(which: "quick" | "deep") {
   let report: CleanReport | null = null;
   try {
     report = await invoke<CleanReport>("clean", { which });
-    settings = { ...DEFAULT_SETTINGS, ...(await invoke<Settings>("get_settings")) };
-    scan = await invoke<ScanResult>("scan");
   } catch { /* report stays null */ }
+  // Refresh settings (last clean / freed total) and rescan separately: a
+  // failure in one must not leave health, junk, stats or footer stale
+  // after a successful clean.
+  try {
+    settings = { ...DEFAULT_SETTINGS, ...(await invoke<Settings>("get_settings")) };
+    settings.lang = "EN"; // English only, whatever older builds saved
+  } catch { /* keep current settings */ }
+  try {
+    scan = await invoke<ScanResult>("scan");
+    lastScanAt = new Date();
+  } catch { /* keep previous scan */ }
   window.clearInterval(iv);
   $("#scanline")?.classList.remove("on");
   if (btn) { btn.disabled = false; btn.innerHTML = btnHTML; }
@@ -548,10 +591,9 @@ export async function initBridge() {
     e.stopPropagation();
     getCurrentWindow().center().catch(() => {});
   }, true);
-  $$<HTMLElement>(".navbtn").forEach((b) => b.addEventListener("click", () => {
-    const w = PAGE_WIDTH[b.dataset.view ?? "dashboard"] ?? 1240;
-    getCurrentWindow().setSize(new LogicalSize(w, 720)).catch(() => {});
-  }));
+  // Lock the one Dashboard size once at startup; page switches never
+  // resize the window, so Settings/Large/Duplicate stay 1240x720 too.
+  getCurrentWindow().setSize(new LogicalSize(WINDOW_WIDTH, WINDOW_HEIGHT)).catch(() => {});
   intercept("scanBtn", () => { if (!busy) void runScan(false); });
   intercept("cleanBtn", () => { if (!busy) void runClean("quick"); });
   intercept("deepBtn", () => { if (!busy) void runClean("deep"); });
@@ -601,11 +643,6 @@ export async function initBridge() {
     if (text) settings.time = text;
     persist(); paintSettings();
   });
-  after("#langSeg button", () => {
-    settings.lang = document.body.classList.contains("lang-bn") ? "BN" : "EN";
-    persist();
-    window.setTimeout(() => { paintAll(); }, 30);
-  });
   after("#soundBtn", () => {
     settings.sound = !$("#soundBtn")?.classList.contains("off");
     persist();
@@ -615,8 +652,7 @@ export async function initBridge() {
     paintSettings();
     await invoke("ui_ready");
     await runScan(true, true);
-    // The design's health count-up runs 1.7s; repaint real health after it.
-    window.setTimeout(paintDashboard, 1900);
+    // paintDashboard itself repaints after the design's mock count-up.
   } catch {
     // Browser preview: design mock data stays visible.
   }

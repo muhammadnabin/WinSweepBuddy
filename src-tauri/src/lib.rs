@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -390,10 +390,26 @@ fn privacy_files(recent: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Explorer Home "Recent / Activity" rows such as OneDrive Clipchamp
+/// projects ("… edited this") are NOT local Recent shortcuts — they are
+/// account-based insights fetched from the Microsoft account / OneDrive
+/// (Graph), so deleting Recent .lnk files can never remove them. The
+/// Folder Options privacy checkbox "Include account-based insights,
+/// recent, favorite, and recommended files" is this HKCU DWORD; setting
+/// it to 0 stops Explorer requesting/displaying that cloud activity.
+/// Local Recent and pinned Quick Access folders are untouched, no file
+/// is deleted, and the user can re-enable it in Folder Options.
+const PRIVACY_CLOUD_ACTIVITY_OFF: (&str, &str, u32) = (
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
+    "ShowCloudFilesInQuickAccess",
+    0,
+);
+
 /// Mimic Explorer's own "Clear File Explorer history": clears Recent
 /// activity + frequent (unpinned) Quick Access folders, keeps pinned
 /// folders and every original file. Also drops search/run/typed-path
-/// history keys.
+/// history keys and turns off account-based (OneDrive/Graph) activity
+/// in Explorer Home, which local history clearing cannot remove.
 #[cfg(windows)]
 fn clear_explorer_history() {
     unsafe {
@@ -401,6 +417,21 @@ fn clear_explorer_history() {
         win::SHAddToRecentDocs(1, std::ptr::null());
     }
     use std::os::windows::process::CommandExt;
+    let (key, name, value) = PRIVACY_CLOUD_ACTIVITY_OFF;
+    let _ = Command::new("reg")
+        .args([
+            "add",
+            key,
+            "/v",
+            name,
+            "/t",
+            "REG_DWORD",
+            "/d",
+            &value.to_string(),
+            "/f",
+        ])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output();
     for key in [
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs",
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths",
@@ -413,6 +444,11 @@ fn clear_explorer_history() {
             .args(["delete", key, "/f"])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output();
+    }
+    unsafe {
+        // SHCNE_ASSOCCHANGED: tell Explorer to refresh its Home view so
+        // the cloud Activity rows disappear without restarting Explorer.
+        win::SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null());
     }
 }
 #[cfg(not(windows))]
@@ -505,6 +541,59 @@ mod win {
             free_avail: *mut u64,
             total: *mut u64,
             total_free: *mut u64,
+        ) -> i32;
+    }
+    // Shell API used to open Explorer with the file actually selected /
+    // highlighted (SHOpenFolderAndSelectItems). shell32/ole32 are not
+    // guaranteed in Rust's default link set, so name them explicitly.
+    #[link(name = "shell32")]
+    extern "system" {
+        pub fn ILCreateFromPathW(path: *const u16) -> *mut u8;
+        pub fn ILClone(pidl: *const u8) -> *mut u8;
+        pub fn ILRemoveLastID(pidl: *mut u8) -> i32;
+        pub fn ILFindLastID(pidl: *const u8) -> *mut u8;
+        pub fn ILFree(pidl: *mut u8);
+        pub fn SHOpenFolderAndSelectItems(
+            folder: *const u8,
+            count: u32,
+            items: *const *const u8,
+            flags: u32,
+        ) -> i32;
+        pub fn SHChangeNotify(event: i32, flags: u32, item1: *const u8, item2: *const u8);
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        pub fn CoInitializeEx(reserved: *const u8, coinit: u32) -> i32;
+        pub fn CoUninitialize();
+    }
+    #[repr(C)]
+    pub struct Margins {
+        pub left: i32,
+        pub right: i32,
+        pub top: i32,
+        pub bottom: i32,
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+        pub fn DwmExtendFrameIntoClientArea(hwnd: isize, margins: *const Margins) -> i32;
+    }
+    extern "system" {
+        pub fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        pub fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        pub fn SetWindowPos(
+            hwnd: isize,
+            after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
         ) -> i32;
     }
     // Performance Data Helper lives in pdh.lib, which Rust does not link by
@@ -840,77 +929,233 @@ fn item(p: &Path, size: u64, extra: String) -> FileItem {
         extra,
     }
 }
-fn large_files() -> Vec<FileItem> {
-    CANCEL.store(false, Ordering::Relaxed);
-    let mut list = Vec::new();
-    for r in user_roots() {
-        for f in all_files(&r) {
-            if let Ok(md) = fs::metadata(&f) {
-                if md.len() >= (1 << 30) {
-                    let ext = f
-                        .extension()
-                        .map(|e| e.to_string_lossy().to_uppercase())
-                        .unwrap_or_default();
-                    list.push(item(&f, md.len(), ext));
+/// Every fixed and removable drive root (C:\, D:\, E:\, ...). Network and
+/// optical drives are left out: they can be slow, metered or read-only media,
+/// and this scan is for the PC's own storage.
+#[cfg(windows)]
+fn scan_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    unsafe {
+        let mask = win::GetLogicalDrives();
+        for i in 0..26 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let root = PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char));
+            let w = win::wide(&root.to_string_lossy());
+            // DRIVE_REMOVABLE = 2, DRIVE_FIXED = 3.
+            if matches!(win::GetDriveTypeW(w.as_ptr()), 2 | 3) && root.is_dir() {
+                roots.push(root);
+            }
+        }
+    }
+    roots
+}
+#[cfg(not(windows))]
+fn scan_roots() -> Vec<PathBuf> {
+    let h = home();
+    if h.is_dir() { vec![h] } else { vec![] }
+}
+
+/// OS / installer-owned folders at a drive root. Large & Duplicate scans
+/// cover every other folder on every drive, but never offer these up for
+/// manual deletion. A same-named folder nested inside the user's own folders
+/// (e.g. E:\Projects\Windows) is NOT protected and is scanned normally.
+fn protected_scan_dir(root: &Path, path: &Path) -> bool {
+    if path.parent() != Some(root) {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        name.as_str(),
+        "windows"
+            | "windows.old"
+            | "program files"
+            | "program files (x86)"
+            | "$recycle.bin"
+            | "system volume information"
+            | "recovery"
+            | "config.msi"
+            | "msocache"
+            | "$winreagent"
+            | "$windows.~bt"
+            | "$windows.~ws"
+            | "perflogs"
+            | "documents and settings"
+    )
+}
+#[cfg(windows)]
+fn is_system_or_reparse(md: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT (junctions/links).
+    md.file_attributes() & (0x4 | 0x400) != 0
+}
+#[cfg(not(windows))]
+fn is_system_or_reparse(_md: &fs::Metadata) -> bool { false }
+
+/// Stream every file of at least `min_size` under every folder of `roots`.
+/// Iterative (no recursion limit on deep trees), never follows links or
+/// junctions, skips protected/system entries and unreadable folders, and
+/// stops promptly when the user cancels. Read-only: nothing is deleted.
+fn scan_files(roots: &[PathBuf], min_size: u64, visit: &mut dyn FnMut(PathBuf, u64)) {
+    for root in roots {
+        let mut stack: Vec<(PathBuf, u32)> = vec![(root.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if CANCEL.load(Ordering::Relaxed) {
+                return;
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue, // no permission / vanished: skip quietly
+            };
+            for entry in entries.flatten() {
+                if CANCEL.load(Ordering::Relaxed) {
+                    return;
+                }
+                let ft = match entry.file_type() {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                let md = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if is_system_or_reparse(&md) {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if depth < 64 && !protected_scan_dir(root, &path) {
+                        stack.push((path, depth + 1));
+                    }
+                } else if ft.is_file() && md.len() >= min_size {
+                    visit(path, md.len());
                 }
             }
         }
     }
+}
+
+fn large_files_from(roots: &[PathBuf]) -> Vec<FileItem> {
+    let mut list: Vec<FileItem> = Vec::new();
+    scan_files(roots, 1 << 30, &mut |f, size| {
+        let ext = f
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default();
+        list.push(item(&f, size, ext));
+        // Keep memory bounded on a whole-PC scan: only the top 100 survive.
+        if list.len() >= 1000 {
+            list.sort_by(|a, b| b.size.cmp(&a.size));
+            list.truncate(100);
+        }
+    });
     list.sort_by(|a, b| b.size.cmp(&a.size));
     list.truncate(100);
     list
 }
-fn duplicate_files() -> Vec<FileItem> {
+fn large_files() -> Vec<FileItem> {
     CANCEL.store(false, Ordering::Relaxed);
-    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    for r in user_roots() {
-        for f in all_files(&r) {
-            if let Ok(md) = fs::metadata(&f) {
-                if md.len() >= (1 << 20) {
-                    by_size.entry(md.len()).or_default().push(f);
-                }
-            }
+    let roots = scan_roots();
+    log(&format!("Large Files scan: {} drive(s), all folders", roots.len()));
+    large_files_from(&roots)
+}
+
+/// Cheap fingerprint: size + first and last 64 KiB. Only files that collide
+/// here (and on size) get a full SHA-256, so a whole-PC duplicate scan does
+/// not read every large file end to end.
+fn partial_hash(f: &Path, size: u64) -> Option<String> {
+    let mut fh = fs::File::open(f).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+    let mut buf = vec![0u8; 65536];
+    let n = fh.read(&mut buf).ok()?;
+    hasher.update(&buf[..n]);
+    if size > 65536 {
+        fh.seek(SeekFrom::End(-65536)).ok()?;
+        let n = fh.read(&mut buf).ok()?;
+        hasher.update(&buf[..n]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+fn full_hash(f: &Path) -> Option<String> {
+    let mut fh = fs::File::open(f).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 262144];
+    loop {
+        if CANCEL.load(Ordering::Relaxed) {
+            return None;
+        }
+        match fh.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None, // locked/unreadable: never guess a match
         }
     }
-    let mut list = Vec::new();
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn duplicate_files_from(roots: &[PathBuf]) -> Vec<FileItem> {
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    scan_files(roots, 1 << 20, &mut |f, size| {
+        by_size.entry(size).or_default().push(f);
+    });
+    // Confirmed duplicate groups: (file size, copies). Exact content match
+    // only — size, then partial hash, then full SHA-256 must all agree.
+    let mut groups: Vec<(u64, Vec<PathBuf>)> = Vec::new();
     for (size, group) in by_size.into_iter().filter(|(_, g)| g.len() > 1) {
         if CANCEL.load(Ordering::Relaxed) {
             break;
         }
-        let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut by_partial: HashMap<String, Vec<PathBuf>> = HashMap::new();
         for f in group {
-            if let Ok(mut fh) = fs::File::open(&f) {
-                let mut hasher = Sha256::new();
-                let mut buf = [0u8; 65536];
-                let mut ok = true;
-                loop {
-                    match fh.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => hasher.update(&buf[..n]),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    by_hash
-                        .entry(format!("{:x}", hasher.finalize()))
-                        .or_default()
-                        .push(f);
-                }
+            if let Some(h) = partial_hash(&f, size) {
+                by_partial.entry(h).or_default().push(f);
             }
         }
-        for (_, copies) in by_hash.into_iter().filter(|(_, g)| g.len() > 1) {
-            let n = copies.len();
-            for f in copies {
-                list.push(item(&f, size, format!("{} copies", n)));
+        for (_, group) in by_partial.into_iter().filter(|(_, g)| g.len() > 1) {
+            if CANCEL.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for f in group {
+                if let Some(h) = full_hash(&f) {
+                    by_hash.entry(h).or_default().push(f);
+                }
+            }
+            for (_, copies) in by_hash.into_iter().filter(|(_, g)| g.len() > 1) {
+                groups.push((size, copies));
             }
         }
     }
-    list.sort_by(|a, b| b.size.cmp(&a.size));
-    list.truncate(200);
+    // Biggest wasted space first; whole groups only, never split a group
+    // across the row cap.
+    groups.sort_by_key(|(size, copies)| {
+        std::cmp::Reverse(size.saturating_mul((copies.len() - 1) as u64))
+    });
+    let mut list = Vec::new();
+    for (size, copies) in groups {
+        if list.len() >= 500 {
+            break;
+        }
+        let n = copies.len();
+        for f in copies.into_iter().take(1000) {
+            list.push(item(&f, size, format!("{} copies", n)));
+        }
+    }
     list
+}
+fn duplicate_files() -> Vec<FileItem> {
+    CANCEL.store(false, Ordering::Relaxed);
+    let roots = scan_roots();
+    log(&format!("Duplicate Files scan: {} drive(s), all folders", roots.len()));
+    duplicate_files_from(&roots)
 }
 fn leftovers() -> Vec<FileItem> {
     CANCEL.store(false, Ordering::Relaxed);
@@ -1005,10 +1250,72 @@ fn to_24h(t: &str) -> String {
     }
     format!("{:02}:{:02}", h, m)
 }
+/// Normalise a path for Explorer: backslashes, and no `\\?\` verbatim
+/// prefix (the shell APIs and explorer.exe both mishandle it for select).
+fn explorer_path(path: &str) -> String {
+    let p = path.trim().replace('/', "\\");
+    let p = p.strip_prefix("\\\\?\\UNC\\").map(|r| format!("\\\\{}", r)).unwrap_or(p);
+    p.strip_prefix("\\\\?\\").map(|r| r.to_string()).unwrap_or(p)
+}
+
+/// Open Explorer at the item's folder with the item itself selected /
+/// highlighted. The old `explorer.exe /select,<path>` single-argument form
+/// lost the selection whenever the path contained spaces (Rust quoted the
+/// whole `/select,...` argument, so Explorer just opened the folder with
+/// nothing selected — reported on Large Files clicks). The shell API
+/// SHOpenFolderAndSelectItems(parent, [child]) selects reliably for files
+/// and folders alike; the correctly-quoted `/select,"<path>"` raw argument
+/// is only a fallback if the shell call fails.
 fn open_location(path: &str) {
-    let _ = Command::new("explorer.exe")
-        .arg(format!("/select,{}", path))
-        .spawn();
+    let path = explorer_path(path);
+    #[cfg(windows)]
+    {
+        if shell_select(&path) {
+            return;
+        }
+        log(&format!("Explorer select fell back for {}", path));
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path))
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(windows)]
+fn shell_select(path: &str) -> bool {
+    unsafe {
+        // COINIT_APARTMENTTHREADED = 2. S_OK (0) / S_FALSE (1) both mean we
+        // must balance with CoUninitialize; RPC_E_CHANGED_MODE means COM is
+        // already up in another mode, which the shell call still tolerates.
+        let hr_init = win::CoInitializeEx(std::ptr::null(), 2);
+        let ok = (|| {
+            let full = win::ILCreateFromPathW(win::wide(path).as_ptr());
+            if full.is_null() {
+                return false;
+            }
+            let parent = win::ILClone(full);
+            let child = win::ILFindLastID(full);
+            let mut selected = false;
+            if !parent.is_null() && !child.is_null() && win::ILRemoveLastID(parent) != 0 {
+                let items: [*const u8; 1] = [child];
+                selected =
+                    win::SHOpenFolderAndSelectItems(parent, 1, items.as_ptr(), 0) >= 0;
+            }
+            if !parent.is_null() {
+                win::ILFree(parent);
+            }
+            win::ILFree(full);
+            selected
+        })();
+        if hr_init >= 0 {
+            win::CoUninitialize();
+        }
+        ok
+    }
 }
 
 // ---------------------------------------------------------------- commands
@@ -1095,6 +1402,83 @@ fn ui_ready() {
     log("Started OK");
 }
 
+
+/// Kill the Windows accent-coloured native frame for good. `decorations:
+/// false` + `shadow: false` alone was not enough on the user's PC: pressing
+/// any toggle (focus change) made DWM repaint an orange accent border and
+/// native caption buttons over the app. So at the Win32 level: no caption /
+/// thick frame / border / system-menu styles, and DWM border + caption
+/// colours set to NONE so the accent colour can never be drawn. Re-applied
+/// on every focus gain in case anything restores the styles.
+#[cfg(windows)]
+fn strip_native_frame(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        const GWL_STYLE: i32 = -16;
+        const GWL_EXSTYLE: i32 = -20;
+        // Every style that can make Windows draw a native caption/border.
+        const FRAME_STYLES: isize = 0x00C0_0000 // WS_CAPTION
+            | 0x0004_0000 // WS_THICKFRAME
+            | 0x0080_0000 // WS_BORDER
+            | 0x0040_0000 // WS_DLGFRAME
+            | 0x0008_0000 // WS_SYSMENU
+            | 0x0001_0000 // WS_MAXIMIZEBOX
+            | 0x0002_0000; // WS_MINIMIZEBOX (custom minus button minimises)
+        const FRAME_EXSTYLES: isize = 0x0000_0100 // WS_EX_WINDOWEDGE
+            | 0x0000_0200 // WS_EX_CLIENTEDGE
+            | 0x0000_0001 // WS_EX_DLGMODALFRAME
+            | 0x0002_0000; // WS_EX_STATICEDGE
+        let style = win::GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let stripped = style & !FRAME_STYLES;
+        if stripped != style {
+            win::SetWindowLongPtrW(hwnd, GWL_STYLE, stripped);
+        }
+        let exstyle = win::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let stripped_ex = exstyle & !FRAME_EXSTYLES;
+        if stripped_ex != exstyle {
+            win::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, stripped_ex);
+        }
+        // DWM: no non-client rendering at all, no NC paint, square corners,
+        // and border/caption/text colours NONE so the user's orange accent
+        // colour can never be drawn around/above the app.
+        // DWMWA_NCRENDERING_POLICY=2 (DISABLED=1), DWMWA_ALLOW_NCPAINT=4,
+        // DWMWA_WINDOW_CORNER_PREFERENCE=33 (DONOTROUND=1),
+        // DWMWA_BORDER_COLOR=34, CAPTION_COLOR=35, TEXT_COLOR=36.
+        for (attr, value) in [
+            (2u32, 1u32),
+            (4, 0),
+            (33, 1),
+            (34, 0xFFFF_FFFE),
+            (35, 0xFFFF_FFFE),
+            (36, 0xFFFF_FFFE),
+        ] {
+            win::DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                &value as *const u32 as *const core::ffi::c_void,
+                4,
+            );
+        }
+        // Undo any DWM frame extension (sheet-of-glass) tao may have set
+        // for the undecorated shadow: zero margins = no glass frame.
+        let zero = win::Margins { left: 0, right: 0, top: 0, bottom: 0 };
+        win::DwmExtendFrameIntoClientArea(hwnd, &zero);
+        // SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED
+        win::SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            log(&format!(
+                "Native frame stripped: style {:#010x}->{:#010x} exstyle {:#010x}->{:#010x}",
+                style as u32, stripped as u32, exstyle as u32, stripped_ex as u32
+            ));
+        }
+    }
+}
+#[cfg(not(windows))]
+fn strip_native_frame(_hwnd: isize) {}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--scheduled-clean") {
@@ -1108,8 +1492,36 @@ pub fn run() {
     let smoke = args.iter().any(|a| a == "--smoke-ui");
     log("Program start");
     tauri::Builder::default()
-        .setup(move |_app| {
+        .on_window_event(|window, event| {
+            // Re-strip on every event that can make tao/DWM restore the
+            // native frame: focus gain (toggle press), resize, move,
+            // theme/accent change, DPI change.
+            let restrip = matches!(
+                event,
+                tauri::WindowEvent::Focused(true)
+                    | tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::Moved(_)
+                    | tauri::WindowEvent::ThemeChanged(_)
+                    | tauri::WindowEvent::ScaleFactorChanged { .. }
+            );
+            if restrip {
+                #[cfg(windows)]
+                if let Ok(hwnd) = window.hwnd() {
+                    strip_native_frame(hwnd.0 as isize);
+                }
+            }
+        })
+        .setup(move |app| {
             log("Window created");
+            #[cfg(windows)]
+            {
+                use tauri::Manager;
+                if let Some(w) = app.get_webview_window("main") {
+                    if let Ok(hwnd) = w.hwnd() {
+                        strip_native_frame(hwnd.0 as isize);
+                    }
+                }
+            }
             if smoke {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_secs(10));
@@ -1149,6 +1561,18 @@ mod tests {
         assert_eq!(fmt(3 << 30), "3.00 GB");
     }
     #[test]
+    fn explorer_path_normalises() {
+        // Spaces must survive (they broke the old /select, argument);
+        // slashes and the verbatim prefix must not reach the shell.
+        assert_eq!(
+            explorer_path(r"C:\Users\Nabin\My Files\big file.iso"),
+            r"C:\Users\Nabin\My Files\big file.iso"
+        );
+        assert_eq!(explorer_path("E:/Data Output/a b.zip"), r"E:\Data Output\a b.zip");
+        assert_eq!(explorer_path(r"\\?\E:\My Info's\dup file.png"), r"E:\My Info's\dup file.png");
+        assert_eq!(explorer_path(r"\\?\UNC\server\share\f.txt"), r"\\server\share\f.txt");
+    }
+    #[test]
     fn time_convert() {
         assert_eq!(to_24h("10:00 AM"), "10:00");
         assert_eq!(to_24h("7:30 PM"), "19:30");
@@ -1182,10 +1606,79 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
     #[test]
+    fn privacy_turns_off_cloud_activity() {
+        // OneDrive/Clipchamp "edited this" Activity rows are account-
+        // based insights, not local Recent files: Privacy clean must
+        // set exactly this Folder Options DWORD to 0 (HKCU, reversible).
+        assert_eq!(
+            PRIVACY_CLOUD_ACTIVITY_OFF,
+            (
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
+                "ShowCloudFilesInQuickAccess",
+                0
+            )
+        );
+    }
+    #[test]
     fn prefetch_only_old_pf() {
         assert!(is_old_prefetch(Path::new(r"C:\Windows\Temp\a.tmp")));
         assert!(!is_old_prefetch(Path::new(r"C:\Windows\Prefetch\layout.ini")));
         assert!(!is_old_prefetch(Path::new(r"C:\Windows\Prefetch\APP.EXE-123.pf"))); // fresh/missing
+    }
+    #[test]
+    fn protected_only_at_drive_root() {
+        // Root-relative paths so the test runs on any OS; on Windows the
+        // roots passed in are drive roots like C:\ and E:\.
+        let root = Path::new("/");
+        assert!(protected_scan_dir(root, Path::new("/Windows")));
+        assert!(protected_scan_dir(root, Path::new("/Program Files")));
+        assert!(protected_scan_dir(root, Path::new("/$Recycle.Bin")));
+        // Same name inside the user's own folders is scanned normally.
+        assert!(!protected_scan_dir(root, Path::new("/Projects/Windows")));
+        assert!(!protected_scan_dir(root, Path::new("/Users")));
+        assert!(!protected_scan_dir(root, Path::new("/My Info's")));
+    }
+    #[test]
+    fn duplicate_scan_covers_all_folders_and_drives() {
+        let base = std::env::temp_dir().join(format!("wsb-dup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Two "drives", deeply nested folders outside Downloads/Documents/etc.
+        let a = base.join("drive-e").join("My Info's").join("deep").join("deeper");
+        let b = base.join("drive-g").join("OSINT Vault").join("Data Output");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let blob = vec![7u8; (1 << 20) + 123];
+        fs::write(a.join("copy-a.bin"), &blob).unwrap();
+        fs::write(b.join("copy-b.bin"), &blob).unwrap();
+        // Same size, different content: must NOT be reported.
+        fs::write(b.join("same-size.bin"), vec![9u8; (1 << 20) + 123]).unwrap();
+        let roots = vec![base.join("drive-e"), base.join("drive-g")];
+        let got = duplicate_files_from(&roots);
+        let names: Vec<&str> = got.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "got {:?}", names);
+        assert!(names.contains(&"copy-a.bin") && names.contains(&"copy-b.bin"));
+        assert!(got.iter().all(|i| i.extra == "2 copies"));
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn large_scan_covers_all_folders_and_drives() {
+        let base = std::env::temp_dir().join(format!("wsb-large-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let a = base.join("drive-e").join("Games").join("install");
+        let b = base.join("drive-g").join("backups");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        // Sparse files: instant, no real disk use.
+        let big = fs::File::create(a.join("game.pak")).unwrap();
+        big.set_len(2 << 30).unwrap();
+        let bigger = fs::File::create(b.join("backup.iso")).unwrap();
+        bigger.set_len(3 << 30).unwrap();
+        fs::write(b.join("small.txt"), b"hi").unwrap();
+        let roots = vec![base.join("drive-e"), base.join("drive-g")];
+        let got = large_files_from(&roots);
+        let names: Vec<&str> = got.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["backup.iso", "game.pak"]); // biggest first
+        let _ = fs::remove_dir_all(&base);
     }
     #[test]
     fn defaults_safe() {
