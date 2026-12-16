@@ -2560,6 +2560,53 @@
   body{padding:0}
   .window,.window.wide,.window.settings-view,.window.minimized{width:100vw;height:100vh}
   #reopenBtn{display:none!important}
+  /* ==== Fix batch (17 Dec): readability, logo/nav, storage fit, deep fit ====
+     Space design above stays verbatim; these rules only brighten dull text,
+     size the sidebar logo/nav perfectly, make drive tiles fill the row for
+     any drive count, and pin Deep/Quick grids to the fixed height. */
+  :root{--muted:#b3d2c9;--dim:#8fb3a8}
+  body{font-weight:600;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+  .window{border:none;border-radius:0;box-shadow:none}
+  .app{grid-template-columns:218px minmax(0,1fr)}
+  .side{padding:12px 13px;gap:6px}
+  .side .mascot{margin:0 0 12px;display:grid;place-items:center}
+  .side .mascot img{width:178px;height:178px;max-width:100%;object-fit:contain}
+  .navbtn{font-size:15px;line-height:1;padding:11px 12px;gap:10px;align-items:center}
+  .navbtn svg{width:18px;height:18px;flex:none;display:block}
+  .side .foot{font-size:12.5px;line-height:1.6;color:var(--muted)}
+  .side .foot .credit{font-size:13px;padding-left:15px;white-space:nowrap}
+  .card .hint,.vhead p{color:var(--muted)}
+  .cat .tx p,.set .tx p{color:var(--muted);font-size:13px}
+  .window.wide .cat .tx p{font-size:13px}
+  .window.wide .cat .tx b{font-size:15.5px}
+  .health li small{font-size:12.5px;color:var(--muted)}
+  .health li b{font-size:14px}
+  .ring .num span{color:var(--muted);font-size:12px}
+  /* storage: columns follow the real drive count (bridge sets --drive-cols);
+     fewer drives = wider tiles filling the whole row, more drives shrink */
+  #view-dashboard .drives{grid-template-columns:repeat(var(--drive-cols,6),minmax(0,1fr))}
+  .drive-top b{font-size:14.5px}
+  .dstatus{font-size:11.5px;padding:3px 10px}
+  .drive-bar .used{font-size:16px}
+  .drive-free{font-size:12.5px;color:var(--muted)}
+  #view-dashboard .drives[data-cols="1"] .free-full,
+  #view-dashboard .drives[data-cols="2"] .free-full,
+  #view-dashboard .drives[data-cols="3"] .free-full{display:inline}
+  #view-dashboard .drives[data-cols="1"] .free-short,
+  #view-dashboard .drives[data-cols="2"] .free-short,
+  #view-dashboard .drives[data-cols="3"] .free-short,
+  #view-dashboard .drives[data-cols="1"] .free-mini,
+  #view-dashboard .drives[data-cols="2"] .free-mini,
+  #view-dashboard .drives[data-cols="3"] .free-mini{display:none}
+  /* deep/quick perfect fit: rows stretch, summary pinned to the bottom */
+  @media (min-width:901px){
+    .window.wide .main.fit #view-quick.show,
+    .window.wide .main.fit #view-deep.show{height:100%;align-content:stretch}
+    .window.wide .cat{align-self:stretch}
+    .window.wide #view-deep .summary,.window.wide #view-quick .summary{align-self:stretch}
+  }
+  button:focus{outline:none}
+  button:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
 </style>
 </head>
 <body class="wide-view">

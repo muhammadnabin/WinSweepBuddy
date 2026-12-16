@@ -315,7 +315,7 @@ fn paths_for(id: &str, s: &Settings) -> Vec<PathBuf> {
             windir().join("Logs"),
             windir().join("Minidump"),
         ],
-        "privacy" => vec![roaming().join(r"Microsoft\Windows\Recent")],
+        "privacy" => vec![roaming().join(r"Microsoft\Windows\Recent")], // see privacy_files()
         "wu" => vec![windir().join(r"SoftwareDistribution\Download")],
         "winold" => {
             let root = windir()
@@ -350,19 +350,74 @@ fn files_for(id: &str, s: &Settings) -> Vec<PathBuf> {
     if id == "thumb" {
         return thumb_files();
     }
-    let mut files: Vec<PathBuf> = paths_for(id, s).iter().flat_map(|p| all_files(p)).collect();
     if id == "privacy" {
-        // Unpinned Quick Access / Recent shortcuts only; pinned items live in
-        // AutomaticDestinations and are never touched, originals stay.
-        files.retain(|f| {
-            f.extension().map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false)
-        });
+        return privacy_files(&roaming().join(r"Microsoft\Windows\Recent"));
     }
+    let mut files: Vec<PathBuf> = paths_for(id, s).iter().flat_map(|p| all_files(p)).collect();
     if id == "temp" {
         files.retain(|f| is_old_prefetch(f));
     }
     files
 }
+/// Privacy Traces file set: Recent shortcuts + jump-list history.
+/// The Quick Access database (f01b4d95cf55d32a) holds BOTH pinned and
+/// frequent folders, so it is never deleted — frequent/unpinned entries
+/// are cleared through the shell API in clear_explorer_history(), which
+/// keeps pinned folders. Original files are never touched.
+fn privacy_files(recent: &Path) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(rd) = fs::read_dir(recent) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+                v.push(p);
+            }
+        }
+    }
+    for sub in ["AutomaticDestinations", "CustomDestinations"] {
+        if let Ok(rd) = fs::read_dir(recent.join(sub)) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if name.starts_with("f01b4d95cf55d32a") {
+                    continue; // Quick Access pins live here — keep
+                }
+                if e.path().is_file() {
+                    v.push(e.path());
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Mimic Explorer's own "Clear File Explorer history": clears Recent
+/// activity + frequent (unpinned) Quick Access folders, keeps pinned
+/// folders and every original file. Also drops search/run/typed-path
+/// history keys.
+#[cfg(windows)]
+fn clear_explorer_history() {
+    unsafe {
+        // SHARD_PIDL = 1, pv = NULL clears all usage data.
+        win::SHAddToRecentDocs(1, std::ptr::null());
+    }
+    use std::os::windows::process::CommandExt;
+    for key in [
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\WordWheelQuery",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\LastVisitedPidlMRU",
+    ] {
+        let _ = Command::new("reg")
+            .args(["delete", key, "/f"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output();
+    }
+}
+#[cfg(not(windows))]
+fn clear_explorer_history() {}
+
 fn size_for(id: &str, s: &Settings) -> u64 {
     match id {
         "recycle" => recycle_size(),
@@ -430,6 +485,7 @@ mod win {
         pub fn GlobalMemoryStatusEx(m: *mut MemoryStatusEx) -> i32;
         pub fn SHQueryRecycleBinW(root: *const u16, info: *mut QueryRbInfo) -> i32;
         pub fn SHEmptyRecycleBinW(hwnd: isize, root: *const u16, flags: u32) -> i32;
+        pub fn SHAddToRecentDocs(flags: u32, pv: *const u8);
         pub fn NtSetSystemInformation(cls: i32, info: *mut i32, len: u32) -> i32;
         pub fn GetCurrentProcess() -> isize;
         pub fn OpenProcessToken(proc: isize, access: u32, token: *mut isize) -> i32;
@@ -689,6 +745,9 @@ fn do_clean(cats: &[Cat], s: &mut Settings) -> CleanReport {
                 notes.push("Standby memory: needs administrator rights, skipped".into());
             }
             continue;
+        }
+        if c.id == "privacy" {
+            clear_explorer_history();
         }
         let files = files_for(&c.id, s);
         let (mut cf, mut cs, mut cn) = (0u64, 0u64, 0u32);
@@ -1095,6 +1154,38 @@ mod tests {
         assert_eq!(to_24h("7:30 PM"), "19:30");
         assert_eq!(to_24h("12:15 AM"), "00:15");
         assert_eq!(to_24h("12:15 PM"), "12:15");
+    }
+    #[test]
+    fn privacy_keeps_quick_access_pins() {
+        let base = std::env::temp_dir().join(format!("wsb-privacy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("AutomaticDestinations")).unwrap();
+        fs::create_dir_all(base.join("CustomDestinations")).unwrap();
+        for f in [
+            "Screenshot.lnk",
+            "notes.txt",
+            "AutomaticDestinations/f01b4d95cf55d32a.automaticDestinations-ms",
+            "AutomaticDestinations/5f7b5f1e01b83767.automaticDestinations-ms",
+            "CustomDestinations/aa.customDestinations-ms",
+        ] {
+            fs::write(base.join(f), b"x").unwrap();
+        }
+        let got: Vec<String> = privacy_files(&base)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(got.contains(&"Screenshot.lnk".to_string()));
+        assert!(got.iter().any(|n| n.starts_with("5f7b5f1e")));
+        assert!(got.iter().any(|n| n.ends_with("customDestinations-ms")));
+        assert!(!got.iter().any(|n| n.starts_with("f01b4d95"))); // pins kept
+        assert!(!got.contains(&"notes.txt".to_string())); // originals kept
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn prefetch_only_old_pf() {
+        assert!(is_old_prefetch(Path::new(r"C:\Windows\Temp\a.tmp")));
+        assert!(!is_old_prefetch(Path::new(r"C:\Windows\Prefetch\layout.ini")));
+        assert!(!is_old_prefetch(Path::new(r"C:\Windows\Prefetch\APP.EXE-123.pf"))); // fresh/missing
     }
     #[test]
     fn defaults_safe() {

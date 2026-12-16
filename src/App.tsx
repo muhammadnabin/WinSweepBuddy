@@ -182,14 +182,16 @@ function paintDashboard() {
   const arc = $("#ringArc") as unknown as SVGCircleElement | null;
   if (num) num.textContent = String(health);
   if (arc) arc.style.strokeDashoffset = String(402 * (1 - health / 100));
-  const ringLabel = $<HTMLElement>(".ring .num span");
-  if (ringLabel) ringLabel.textContent = health >= 75 ? "Good" : health >= 50 ? "Fair" : "Low";
+  const ringLabel = $<HTMLElement>(".ring .num > span");
+  if (ringLabel) ringLabel.textContent = lang() === "BN"
+      ? (health >= 75 ? "ভালো" : health >= 50 ? "মোটামুটি" : "খারাপ")
+      : (health >= 75 ? "Good" : health >= 50 ? "Fair" : "Low");
   const items = $$<HTMLElement>(".health li small");
   if (items[0]) items[0].innerHTML =
     `${(scan.ram_used / GB).toFixed(1)}/${Math.round(scan.ram_total / GB)} <span class="unit">GB</span>·${scan.ram_pct}%`;
-  if (items[1]) items[1].innerHTML = `${fmtHTML(quickJunk)} found`;
-  if (items[2]) items[2].innerHTML = `${fmtHTML(deepJunk)} found`;
-  if (items[3]) items[3].innerHTML = `${fmtHTML(scan.sizes.privacy ?? 0)} found`;
+  if (items[1]) items[1].innerHTML = `${fmtHTML(quickJunk)} ${lang() === "BN" ? "পাওয়া গেছে" : "found"}`;
+  if (items[2]) items[2].innerHTML = `${fmtHTML(deepJunk)} ${lang() === "BN" ? "পাওয়া গেছে" : "found"}`;
+  if (items[3]) items[3].innerHTML = `${fmtHTML(scan.sizes.privacy ?? 0)} ${lang() === "BN" ? "পাওয়া গেছে" : "found"}`;
   const junk = $("#junkNum");
   if (junk) junk.innerHTML = fmtHTML(quickJunk);
   const stats = $$<HTMLElement>(".stats-card .stat b");
@@ -202,7 +204,7 @@ function paintDashboard() {
   if (foot) {
     const credit = $<HTMLElement>(".credit", foot)?.outerHTML
       ?? '<span class="credit">Crafted by <b>Muhammad Nabin</b></span>';
-    foot.innerHTML = `Last clean: ${esc(settings.last_clean)}<br>Freed so far: <b>${fmtHTML(settings.freed_total)}</b>${credit}`;
+    foot.innerHTML = `${lang() === "BN" ? "শেষ ক্লিন" : "Last clean"}: ${esc(settings.last_clean)}<br>${lang() === "BN" ? "এখন পর্যন্ত খালি হয়েছে" : "Freed so far"}: <b>${fmtHTML(settings.freed_total)}</b>${credit}`;
   }
 }
 function paintDrives() {
@@ -216,6 +218,9 @@ function paintDrives() {
     `<b class="ok">${ok} Healthy</b> · <b class="warn">${drives.length - ok} Warning</b>`;
   const mount = $<HTMLElement>(".drives");
   if (!mount) return;
+  const cols = Math.max(1, Math.min(6, drives.length));
+  mount.dataset.cols = String(cols);
+  mount.style.setProperty("--drive-cols", String(cols));
   mount.innerHTML = drives.map((d) => {
     const free = Math.round(d.free / GB), total = Math.round(d.total / GB);
     return `<div class="drive${d.healthy ? "" : " warn"}">
@@ -560,7 +565,8 @@ export async function initBridge() {
   (["quickList", "deepList"] as const).forEach((listId, li) => {
     const ids = li === 0 ? QUICK_IDS : DEEP_IDS;
     $$<HTMLElement>(`#${listId} .cat`).forEach((row, i) => {
-      $<HTMLElement>(".tgl", row)?.addEventListener("click", () => {
+      $<HTMLElement>(".tgl", row)?.addEventListener("click", (e) => {
+        (e.currentTarget as HTMLElement).blur();
         settings.toggles[ids[i]] = !isOn(ids[i]);
         persist();
         window.setTimeout(paintAll, 0);
@@ -598,6 +604,7 @@ export async function initBridge() {
   after("#langSeg button", () => {
     settings.lang = document.body.classList.contains("lang-bn") ? "BN" : "EN";
     persist();
+    window.setTimeout(() => { paintAll(); }, 30);
   });
   after("#soundBtn", () => {
     settings.sound = !$("#soundBtn")?.classList.contains("off");
