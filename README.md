@@ -21,13 +21,14 @@ Grab **Setup** (installer) or **Portable** (single exe, no install) from
   (`temp`, `%temp%`, `prefetch` included safely), Browser Cache,
   Thumbnail Cache, System Logs & Reports, Privacy Traces.
 - **Deep Scan** — Windows Update Cache, Previous Windows (`Windows.old`,
-  Careful, off by default, asks first), Crash Dumps, DirectX Shader Cache,
+  Careful, off by default — first click turns the button into a red Confirm Delete), Crash Dumps, DirectX Shader Cache,
   Delivery Optimization, RAM / Standby Memory.
 - **Large Files & Duplicate Files** — scans every folder on every fixed
   and removable drive (protected Windows/system folders and links are
   skipped), manual review only, click any row to open its Explorer
-  location. Includes an Empty Folders & Old Installers finder. Nothing
-  is ever auto-deleted here.
+  location. Includes an Empty Folders & Old Installers finder (Scan for
+  Leftovers scans every drive too: empty folders and installer files
+  untouched 6+ months). Nothing is ever auto-deleted here.
 - **Settings** — auto sweep reminder at 2 GB of junk, Daily/Weekly
   scheduled clean (Sun–Sat, analog clock picker) that runs the
   Quick/Deep toggles you selected (Windows.old always needs the in-app

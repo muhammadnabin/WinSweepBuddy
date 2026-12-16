@@ -23,7 +23,7 @@ const T = {
     sweepDone: "Sweep complete!", freed: "Freed",
     lockedSkipped: "locked files skipped", nothingLocked: "nothing was locked",
     nothingSelected: "Nothing selected", toggleFirst: "Toggle something on first.",
-    careful: "Careful", winOldWarn: "Windows.old is selected. Press Deep Clean again to delete the previous Windows installation — you will no longer be able to go back to it.",
+    careful: "Careful", winOldWarn: "Windows.old is selected. Click the red Confirm Delete button to delete the previous Windows installation — you will no longer be able to go back to it.",
     largeFound: "Large files found", dupFound: "Duplicates found",
     leftoversFound: "Leftovers found", manualOnly: "Manual review only.",
     files: "files", total: "total", groups: "groups", copies: "copies",
@@ -92,8 +92,10 @@ let displayedHealth: number | null = null;
 let healthAnim = 0;
 const bridgeStartedAt = Date.now();
 let busy = false;
+let scanCancelRequested = false;
 let reminded = false;
 let winOldArmedUntil = 0;
+let winOldArmTimer = 0;
 
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) =>
   root.querySelector<E>(sel);
@@ -248,13 +250,13 @@ function paintDashboard() {
   };
   dot(0, scan.ram_pct >= 75);
   dot(1, quickJunk > 2 * GB);
-  dot(2, deepJunk > 5 * GB);
+  dot(2, healthDeep > 5 * GB);
   dot(3, (scan.sizes.privacy ?? 0) > 0);
   const items = $$<HTMLElement>(".health li small");
   if (items[0]) items[0].innerHTML =
     `${(scan.ram_used / GB).toFixed(1)}/${Math.round(scan.ram_total / GB)} <span class="unit">GB</span>·${scan.ram_pct}%`;
   if (items[1]) items[1].innerHTML = `${fmtHTML(quickJunk)} ${lang() === "BN" ? "পাওয়া গেছে" : "found"}`;
-  if (items[2]) items[2].innerHTML = `${fmtHTML(deepJunk)} ${lang() === "BN" ? "পাওয়া গেছে" : "found"}`;
+  if (items[2]) items[2].innerHTML = `${fmtHTML(healthDeep)} ${lang() === "BN" ? "পাওয়া গেছে" : "found"}`;
   if (items[3]) items[3].innerHTML = `${fmtHTML(scan.sizes.privacy ?? 0)} ${lang() === "BN" ? "পাওয়া গেছে" : "found"}`;
   const junk = $("#junkNum");
   if (junk) junk.innerHTML = fmtHTML(quickJunk);
@@ -345,6 +347,7 @@ function paintAll() {
 }
 
 async function runScan(announce: boolean, silent = false) {
+  if (busy && !silent) return;
   const btn = $("#scanBtn") as HTMLButtonElement | null;
   const label = btn ? $<HTMLElement>(".scan-label", btn) : null;
   const pct = btn ? $<HTMLElement>(".scan-pct", btn) : null;
@@ -362,24 +365,87 @@ async function runScan(announce: boolean, silent = false) {
     return;
   }
   busy = true;
+  scanCancelRequested = false;
+  const idleSub = sub?.textContent || "NOW";
   if (btn) {
     btn.disabled = true; btn.classList.add("is-scanning");
     btn.style.setProperty("--p", "0%"); btn.style.setProperty("--pnum", "0");
   }
   if (label) label.textContent = "SCANNING";
   if (sub) sub.textContent = "";
+  if (pct) pct.textContent = "0%";
   $("#scanline")?.classList.add("on");
   popup(t().scanning, t().scanning, { busy: true, progress: 0 });
-  let p = 0;
-  const iv = window.setInterval(() => {
-    p = Math.min(92, p + 4);
-    if (pct) pct.textContent = `${p}%`;
+  // The real scan runs immediately, in parallel — it is not slowed.
+  // Only the orb animation has a satisfying minimum duration: a fast
+  // (cached/parallel) scan used to flash past before the radar/ring
+  // could be seen. Results are revealed when the animation lands.
+  const SCAN_ANIM_MIN_MS = 2800;
+  let fresh: ScanResult | null = null;
+  let scanDone = false;
+  const scanPromise = invoke<ScanResult>("scan")
+    .then((r) => { fresh = r; })
+    .catch(() => { /* keep previous */ })
+    .finally(() => { scanDone = true; });
+  const setProgress = (p: number) => {
+    if (pct) pct.textContent = `${Math.round(p)}%`;
     btn?.style.setProperty("--p", `${p}%`);
-    btn?.style.setProperty("--pnum", String(p));
+    btn?.style.setProperty("--pnum", p.toFixed(2)); // decimal = smooth arc
     popupProgress(t().scanning, p);
-  }, 90);
-  try { scan = await invoke<ScanResult>("scan"); lastScanAt = new Date(); } catch { /* keep previous */ }
-  window.clearInterval(iv);
+  };
+  const startedAt = performance.now();
+  let shown = 0;
+  await new Promise<void>((resolve) => {
+    const frame = () => {
+      if (scanCancelRequested) { resolve(); return; }
+      const elapsed = performance.now() - startedAt;
+      if (elapsed < SCAN_ANIM_MIN_MS) {
+        // easeInOutSine to 96%: gentle start, full sweep, soft landing.
+        const f = elapsed / SCAN_ANIM_MIN_MS;
+        shown = (0.5 - Math.cos(Math.PI * f) / 2) * 96;
+        setProgress(shown);
+        requestAnimationFrame(frame);
+      } else if (!scanDone) {
+        // Scan still working: creep 96 -> 99, never fake 100.
+        shown = Math.min(99, 96 + ((elapsed - SCAN_ANIM_MIN_MS) / 4000) * 3);
+        setProgress(shown);
+        requestAnimationFrame(frame);
+      } else {
+        resolve();
+      }
+    };
+    requestAnimationFrame(frame);
+  });
+  const restoreIdle = async () => {
+    // Wait for the backend scan to actually stop before releasing
+    // busy: releasing early let a clean start while the old scan was
+    // still walking, and its stale result could land after the clean.
+    await scanPromise;
+    $("#scanline")?.classList.remove("on");
+    busy = false;
+    btn?.classList.remove("is-scanning", "is-done");
+    btn?.style.setProperty("--p", "0%"); btn?.style.setProperty("--pnum", "0");
+    if (ic) ic.innerHTML = scanIcon;
+    if (label) label.textContent = "SCAN";
+    if (sub) sub.textContent = idleSub;
+    if (pct) pct.textContent = "";
+    if (btn) btn.disabled = false;
+  };
+  if (scanCancelRequested) { await restoreIdle(); return; }
+  // Final ease from wherever the ring is to a clean 100%.
+  const from = shown;
+  const finalStart = performance.now();
+  await new Promise<void>((resolve) => {
+    const frame = () => {
+      if (scanCancelRequested) { resolve(); return; }
+      const f = Math.min(1, (performance.now() - finalStart) / 300);
+      setProgress(from + (100 - from) * (1 - Math.pow(1 - f, 3)));
+      if (f < 1) requestAnimationFrame(frame); else resolve();
+    };
+    requestAnimationFrame(frame);
+  });
+  if (scanCancelRequested) { await restoreIdle(); return; }
+  if (fresh) { scan = fresh; lastScanAt = new Date(); }
   $("#scanline")?.classList.remove("on");
   busy = false;
   paintAll();
@@ -408,7 +474,33 @@ async function runScan(announce: boolean, silent = false) {
   }, 1600);
 }
 
+// Deep Clean confirm state: first click (Windows.old selected) turns the
+// Deep Clean button itself into a red/yellow Confirm Delete button so it
+// is unmistakable what to press next; auto-reverts after 6 seconds.
+function disarmDeepConfirm() {
+  winOldArmedUntil = 0;
+  window.clearTimeout(winOldArmTimer);
+  const btn = $("#deepBtn") as HTMLButtonElement | null;
+  if (btn && btn.classList.contains("confirm-armed")) {
+    btn.classList.remove("confirm-armed");
+    btn.textContent = "Deep Clean";
+    btn.removeAttribute("aria-label");
+  }
+}
+function armDeepConfirm() {
+  winOldArmedUntil = Date.now() + 6000;
+  const btn = $("#deepBtn") as HTMLButtonElement | null;
+  if (btn) {
+    btn.classList.add("confirm-armed");
+    btn.textContent = "Confirm Delete";
+    btn.setAttribute("aria-label", "Confirm: delete Windows.old and run Deep Clean");
+  }
+  window.clearTimeout(winOldArmTimer);
+  winOldArmTimer = window.setTimeout(disarmDeepConfirm, 6000);
+}
+
 async function runClean(which: "quick" | "deep") {
+  if (busy) return;
   const ids = which === "quick" ? QUICK_IDS : DEEP_IDS;
   const selected = selectedTotal(ids);
   // Zero measured bytes can still be real work (Privacy registry/Recent
@@ -416,11 +508,11 @@ async function runClean(which: "quick" | "deep") {
   if (!ids.some(isOn)) { popup(t().nothingSelected, t().toggleFirst, { warn: true }); return; }
   await flushPersist();
   if (which === "deep" && isOn("winold") && Date.now() > winOldArmedUntil) {
-    winOldArmedUntil = Date.now() + 8000;
+    armDeepConfirm();
     popup(t().careful, t().winOldWarn, { warn: true });
     return;
   }
-  winOldArmedUntil = 0;
+  disarmDeepConfirm();
   busy = true;
   const btn = $(which === "quick" ? "#cleanBtn" : "#deepBtn") as HTMLButtonElement | null;
   const btnHTML = btn?.innerHTML ?? "";
@@ -498,6 +590,7 @@ const dirOf = (path: string) => path.replace(/\\[^\\]*$/, "");
 async function runFileScan(kind: "large" | "duplicate" | "leftovers", btn: HTMLButtonElement) {
   if (busy) return;
   busy = true;
+  scanCancelRequested = false;
   const btnHTML = btn.innerHTML;
   btn.disabled = true;
   btn.textContent = kind === "large" ? "Scanning Large Files…"
@@ -508,10 +601,23 @@ async function runFileScan(kind: "large" | "duplicate" | "leftovers", btn: HTMLB
   let p = 0;
   const iv = window.setInterval(() => { p = Math.min(92, p + 4); popupProgress(t().scanning, p); }, 120);
   let items: FileItem[] = [];
+  let failed = false;
   try {
     items = await invoke<FileItem[]>(
       kind === "large" ? "large" : kind === "duplicate" ? "duplicates" : "leftovers_cmd");
-  } catch { items = []; }
+  } catch { failed = true; }
+  if (failed || scanCancelRequested) {
+    // Never present a failed/cancelled scan as "0 found".
+    window.clearInterval(iv);
+    $("#scanline")?.classList.remove("on");
+    btn.disabled = false;
+    btn.innerHTML = btnHTML;
+    busy = false;
+    popup(scanCancelRequested ? t().cancelled : "Scan failed",
+      scanCancelRequested ? t().cancelled : "Could not complete the scan. Try again.",
+      { warn: true });
+    return;
+  }
   window.clearInterval(iv);
   $("#scanline")?.classList.remove("on");
   btn.disabled = false;
@@ -548,12 +654,15 @@ async function runFileScan(kind: "large" | "duplicate" | "leftovers", btn: HTMLB
       mount.innerHTML = "";
       groups.forEach((group) => {
         const f = group[0];
-        const extra = f.size * (group.length - 1);
-        wasted += extra; copies += group.length;
+        // Backend caps displayed copies at 100; extra carries the true
+        // total so wasted/copies never under-report a huge group.
+        const totalCopies = parseInt(f.extra, 10) || group.length;
+        const extra = f.size * (totalCopies - 1);
+        wasted += extra; copies += totalCopies;
         const el = document.createElement("div");
         el.className = "dup-group";
         el.innerHTML = `<div class="dup-head"><span class="ext">${esc(extOf(f.name))}</span><b>${esc(f.name)}</b>`
-          + `<span class="tag care">${group.length} ${t().copies}</span>`
+          + `<span class="tag care">${totalCopies} ${t().copies}</span>`
           + `<span class="wasted">${fmtHTML(extra)} ${t().extraCopies}</span></div>`
           + group.map((c, i) => `<div class="dup-copy"><span class="n">${i + 1}</span>`
             + `<div class="tx"><span>${esc(c.path)}</span><small>identical content</small></div>`
@@ -611,6 +720,7 @@ function intercept(id: string, handler: (btn: HTMLButtonElement) => void) {
 export async function initBridge() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && busy) {
+      scanCancelRequested = true;
       invoke("cancel").catch(() => {});
       popup(t().cancelled, t().cancelled, { warn: true });
     }
@@ -632,16 +742,41 @@ export async function initBridge() {
   // No startup setSize: the extra resize repainted the native frame.
   void WINDOW_WIDTH; void WINDOW_HEIGHT;
   intercept("scanBtn", () => { if (!busy) void runScan(false); });
+  intercept("againBtn", () => {
+    // "Scan Again" must really rescan, not just reveal the stale list.
+    const done = $("#cleanDone"); if (done) done.style.display = "none";
+    $("#view-quick")?.classList.remove("cleaned");
+    const list = $("#quickList"); if (list) list.style.display = "";
+    const summary = $("#quickSummary"); if (summary) summary.style.display = "";
+    if (!busy) void runScan(false, true);
+  });
   intercept("cleanBtn", () => { if (!busy) void runClean("quick"); });
   intercept("deepBtn", () => { if (!busy) void runClean("deep"); });
   intercept("scanLargeBtn", (btn) => void runFileScan("large", btn));
   intercept("scanDupBtn", (btn) => void runFileScan("duplicate", btn));
   intercept("scanLeftoverBtn", (btn) => void runFileScan("leftovers", btn));
-  intercept("licenceBtn", () => {
+  // Licence download: direct listener on the button itself (not only
+  // the delegated capture intercept), immediate visible feedback, and
+  // on success Explorer opens with the saved file selected so the
+  // download is unmistakable. Errors show the real reason.
+  let licenceBusy = false;
+  const downloadLicence = () => {
+    if (licenceBusy) return;
+    licenceBusy = true;
+    popup("Downloading licence…", "Saving WinSweepBuddy-LICENSE.txt to Downloads.");
     invoke<string>("save_licence")
-      .then((path) => popup("Licence downloaded", path))
-      .catch(() => popup("Licence", "Could not save the licence file.", { warn: true }));
+      .then((path) => {
+        popup("Licence downloaded", path);
+        invoke("open_path", { path }).catch(() => {});
+      })
+      .catch((err) => popup("Licence download failed", String(err), { warn: true }))
+      .finally(() => { licenceBusy = false; });
+  };
+  $("#licenceBtn")?.addEventListener("click", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    downloadLicence();
   });
+  intercept("licenceBtn", downloadLicence);
   intercept("openLogBtn", () => {
     popup(t().opening, "%LOCALAPPDATA%\\WinSweepBuddy\\logs\\winsweep.log");
     invoke("open_log").catch(() => {});
@@ -652,6 +787,7 @@ export async function initBridge() {
       $<HTMLElement>(".tgl", row)?.addEventListener("click", (e) => {
         (e.currentTarget as HTMLElement).blur();
         settings.toggles[ids[i]] = !isOn(ids[i]);
+        if (li === 1) disarmDeepConfirm();
         persist();
         window.setTimeout(paintAll, 0);
       });

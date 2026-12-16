@@ -2627,8 +2627,8 @@
 
   /* About licence download: same line/height, whole line is the button */
   #view-settings .set-about .licence button{display:flex;align-items:center;gap:7px;
-    width:100%;padding:0;border:none;background:none;cursor:pointer;text-align:left;
-    font:inherit;color:inherit}
+    width:100%;padding:2px 0;border:none;background:none;cursor:pointer;text-align:left;
+    font:inherit;color:inherit;position:relative;z-index:2;pointer-events:auto}
   #view-settings .set-about .licence button svg{width:14px;height:14px;flex:none;color:var(--cyan)}
   #view-settings .set-about .licence .licence-dl{flex:none;color:var(--cyan);
     border:1px solid var(--line);border-radius:7px;padding:2px 8px;
@@ -2637,6 +2637,13 @@
     background:rgba(34,211,238,.16);box-shadow:0 0 14px rgba(34,211,238,.25)}
   #view-settings .set-about .licence button:focus-visible{
     outline:2px solid var(--cyan);outline-offset:2px;border-radius:7px}
+
+  /* Deep Clean confirm state: button itself turns red/yellow */
+  #deepBtn.confirm-armed{background:linear-gradient(92deg,#f59e0b,#f97316 52%,#ef4444)!important;
+    color:#1a0b00!important;border-color:rgba(255,255,255,.35)!important;
+    box-shadow:0 8px 26px rgba(249,115,22,.45),0 2px 8px rgba(239,68,68,.35),inset 0 1px 0 rgba(255,255,255,.5)!important;
+    animation:confirmPulse 1s ease-in-out infinite}
+  @keyframes confirmPulse{0%,100%{filter:brightness(1)}50%{filter:brightness(1.14)}}
 </style>
 </head>
 <body class="wide-view">
@@ -2863,7 +2870,7 @@
             </div>
             <div class="scan-card">
               <h3>Empty Folders &amp; Old Installers <span class="tag care">Manual review</span></h3>
-              <p>Empty folders, and installer files untouched for 6+ months.</p>
+              <p>Empty folders &amp; old installers on every drive, untouched 6+ months.</p>
               <button class="btn btn-primary" id="scanLeftoverBtn">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><circle cx="15.5" cy="14.5" r="3.2"/><path d="m18 17 2.2 2.2"/></svg>
                 Scan for Leftovers
@@ -4184,7 +4191,7 @@
       "তোমার সবচেয়ে বড় ফাইল, সাথে খালি ফোল্ডার ও পুরনো ইনস্টলার। কোনটা রাখবে তুমিই ঠিক করো।",
     "Manual review":"ম্যানুয়াল রিভিউ","Biggest files, sorted by size.":"সবচেয়ে বড় ফাইল, সাইজ অনুযায়ী সাজানো।",
     "Scan Large Files":"বড় ফাইল স্ক্যান করো","Empty Folders & Old Installers":"খালি ফোল্ডার ও পুরনো ইনস্টলার",
-    "Empty folders, and installer files untouched for 6+ months.":"খালি ফোল্ডার, আর 6+ মাস ছোঁয়া হয়নি এমন ইনস্টলার ফাইল।",
+    "Empty folders & old installers on every drive, untouched 6+ months.":"সব ড্রাইভে খালি ফোল্ডার ও পুরনো ইনস্টলার, 6+ মাস ছোঁয়া হয়নি।",
     "Scan for Leftovers":"বাকি জিনিস স্ক্যান করো","Not scanned yet":"এখনো স্ক্যান হয়নি",
     "Manual review only.":"শুধু ম্যানুয়াল রিভিউ।",
     "Never auto-deleted. Click a file to open its folder in Explorer, file selected.":

@@ -109,6 +109,14 @@ fn load_settings() -> Settings {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
+/// Frontend saves must never roll back clean bookkeeping: a scheduled
+/// clean (or another window) may have updated last_clean/freed_total
+/// after the UI loaded its copy. Disk wins for those two fields.
+fn merge_settings_for_save(mut incoming: Settings, disk: &Settings) -> Settings {
+    incoming.last_clean = disk.last_clean.clone();
+    incoming.freed_total = incoming.freed_total.max(disk.freed_total);
+    incoming
+}
 fn save_settings(s: &Settings) {
     let _ = fs::create_dir_all(app_dir());
     if let Ok(j) = serde_json::to_string_pretty(s) {
@@ -404,6 +412,16 @@ fn paths_for(id: &str, s: &Settings) -> Vec<PathBuf> {
         _ => vec![],
     }
 }
+/// Overlapping whitelist roots (nested browser cache dirs, temp aliases)
+/// must never double-count or double-delete the same file: scan size
+/// and clean set are the same deduplicated list.
+fn dedupe_files(files: Vec<(PathBuf, u64)>) -> Vec<(PathBuf, u64)> {
+    let mut seen = HashSet::new();
+    files
+        .into_iter()
+        .filter(|(f, _)| seen.insert(f.to_string_lossy().to_lowercase()))
+        .collect()
+}
 fn files_for(id: &str, s: &Settings) -> Vec<(PathBuf, u64)> {
     if id == "thumb" {
         return thumb_files()
@@ -428,7 +446,7 @@ fn files_for(id: &str, s: &Settings) -> Vec<(PathBuf, u64)> {
     if id == "temp" {
         files.retain(|(f, _)| is_old_prefetch(f));
     }
-    files
+    dedupe_files(files)
 }
 /// Privacy Traces file set: Recent shortcuts + jump-list history.
 /// The Quick Access database (f01b4d95cf55d32a) holds BOTH pinned and
@@ -948,8 +966,8 @@ fn drives() -> Vec<Drive> {
             let letter = (b'A' + i as u8) as char;
             let root = format!("{}:\\", letter);
             let w = win::wide(&root);
-            if win::GetDriveTypeW(w.as_ptr()) != 3 {
-                continue; // DRIVE_FIXED only
+            if !matches!(win::GetDriveTypeW(w.as_ptr()), 2 | 3) {
+                continue; // fixed + removable, like the file scans
             }
             let (mut free_avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
             if win::GetDiskFreeSpaceExW(w.as_ptr(), &mut free_avail, &mut total, &mut total_free) == 0
@@ -982,6 +1000,13 @@ pub struct ScanResult {
     pub ram_pct: u32,
     pub drives: Vec<Drive>,
 }
+static SCAN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A scan may only populate the cache if nothing invalidated it while
+/// it ran (a clean finishing mid-scan) and it was not cancelled —
+/// otherwise stale pre-clean sizes come back as "fresh" status.
+fn scan_cacheable(epoch_at_start: u64, epoch_now: u64, cancelled: bool) -> bool {
+    epoch_at_start == epoch_now && !cancelled
+}
 fn do_scan() -> ScanResult {
     // Short cache: startup + a manual SCAN tap (or clean-rescan) can ask
     // twice in quick succession; a 2s-old result is identical work saved.
@@ -994,6 +1019,7 @@ fn do_scan() -> ScanResult {
         }
     }
     CANCEL.store(false, Ordering::Relaxed);
+    let epoch = SCAN_EPOCH.load(Ordering::Relaxed);
     let s = load_settings();
     // Browsers walked once (was twice: category size + pill list).
     let browser_list = browsers();
@@ -1034,14 +1060,17 @@ fn do_scan() -> ScanResult {
         ram_pct,
         drives: drives(),
     };
-    if let Ok(mut cache) = SCAN_CACHE.lock() {
-        *cache = Some((std::time::Instant::now(), result.clone()));
+    if scan_cacheable(epoch, SCAN_EPOCH.load(Ordering::Relaxed), CANCEL.load(Ordering::Relaxed)) {
+        if let Ok(mut cache) = SCAN_CACHE.lock() {
+            *cache = Some((std::time::Instant::now(), result.clone()));
+        }
     }
     result
 }
 static SCAN_CACHE: std::sync::Mutex<Option<(std::time::Instant, ScanResult)>> =
     std::sync::Mutex::new(None);
 fn invalidate_scan_cache() {
+    SCAN_EPOCH.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut cache) = SCAN_CACHE.lock() {
         *cache = None;
     }
@@ -1149,6 +1178,12 @@ fn do_clean(cats: &[Cat], s: &mut Settings) -> CleanReport {
         if matches!(c.id.as_str(), "temp" | "logs" | "wu" | "winold" | "dumps" | "dx" | "delivery" | "browser") {
             for root in paths_for(&c.id, s) {
                 prune_empty_dirs(&root, 0);
+                // Windows.old itself must go once empty, or the folder
+                // (and the "previous Windows" entry) lingers forever.
+                // remove_dir only succeeds when truly empty.
+                if c.id == "winold" {
+                    let _ = fs::remove_dir(&root);
+                }
             }
         }
         if c.id == "privacy" {
@@ -1180,7 +1215,10 @@ fn do_clean(cats: &[Cat], s: &mut Settings) -> CleanReport {
     // Merge into freshly loaded settings so toggle/schedule changes
     // made while the clean ran are not overwritten by stale state.
     let mut fresh = load_settings();
-    fresh.last_clean = last_clean_stamp();
+    // A cancel before anything was freed is not a clean: do not stamp it.
+    if !cancelled || freed > 0 {
+        fresh.last_clean = last_clean_stamp();
+    }
     fresh.freed_total += freed;
     save_settings(&fresh);
     s.last_clean = fresh.last_clean;
@@ -1228,13 +1266,6 @@ pub struct FileItem {
     /// Grouping by name+size alone merged different files that happened
     /// to share a name and size into one fake duplicate group.
     pub group: String,
-}
-fn user_roots() -> Vec<PathBuf> {
-    ["Downloads", "Documents", "Desktop", "Pictures", "Videos"]
-        .iter()
-        .map(|n| home().join(n))
-        .filter(|p| p.is_dir())
-        .collect()
 }
 fn item(p: &Path, size: u64, extra: String) -> FileItem {
     FileItem {
@@ -1404,6 +1435,9 @@ fn large_files() -> Vec<FileItem> {
 /// here (and on size) get a full SHA-256, so a whole-PC duplicate scan does
 /// not read every large file end to end.
 fn partial_hash(f: &Path, size: u64) -> Option<String> {
+    if CANCEL.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut fh = fs::File::open(f).ok()?;
     let mut hasher = Sha256::new();
     hasher.update(size.to_le_bytes());
@@ -1512,10 +1546,10 @@ fn duplicate_files_from(roots: &[PathBuf]) -> Vec<FileItem> {
             break;
         }
         let mut by_partial: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for f in group {
-            if let Some(h) = partial_hash(&f, size) {
-                by_partial.entry(h).or_default().push(f);
-            }
+        // Parallel like the full hash: a huge same-size group used to
+        // fingerprint serially and ignore Cancel for minutes.
+        for (f, h) in parallel_hash(group, &|p| partial_hash(p, size)) {
+            by_partial.entry(h).or_default().push(f);
         }
         for (_, group) in by_partial.into_iter().filter(|(_, g)| g.len() > 1) {
             if CANCEL.load(Ordering::Relaxed) {
@@ -1555,42 +1589,142 @@ fn duplicate_files() -> Vec<FileItem> {
     log(&format!("Duplicate Files scan: {} drive(s), all folders", roots.len()));
     duplicate_files_from(&roots)
 }
-fn leftovers() -> Vec<FileItem> {
-    CANCEL.store(false, Ordering::Relaxed);
-    let mut list = Vec::new();
-    for r in user_roots() {
+fn is_installer_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe" | "msi" | "msix" | "appx" | "msixbundle" | "appxbundle"
+    )
+}
+fn is_old_installer(path: &Path, modified: std::time::SystemTime) -> bool {
+    let is_installer = path
+        .extension()
+        .map(|e| is_installer_ext(&e.to_string_lossy()))
+        .unwrap_or(false);
+    is_installer
+        && modified
+            .elapsed()
+            .map(|d| d > Duration::from_secs(180 * 86400))
+            .unwrap_or(false)
+}
+/// Cap each group separately. The old code merged both groups, sorted by
+/// size and truncated to 200 — empty folders are 0 bytes, so >200 old
+/// installers silently pushed EVERY empty folder out of the results.
+fn cap_leftovers(mut empty: Vec<FileItem>, mut installers: Vec<FileItem>) -> Vec<FileItem> {
+    empty.sort_by(|a, b| a.path.cmp(&b.path));
+    empty.truncate(200);
+    installers.sort_by(|a, b| b.size.cmp(&a.size));
+    installers.truncate(200);
+    empty.extend(installers);
+    empty
+}
+/// One drive root, one walk: empty folders and old installers collected
+/// together. Same rules as Large/Duplicate — protected OS folders at the
+/// drive root are never entered or offered, links/junctions and system
+/// entries are never followed, unreadable folders are skipped (never
+/// guessed empty), cancel stops promptly. Read-only, manual review only.
+fn leftovers_one_root(root: &Path) -> (Vec<FileItem>, Vec<FileItem>) {
+    let mut empty: Vec<FileItem> = Vec::new();
+    let mut installers: Vec<FileItem> = Vec::new();
+    let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
         if CANCEL.load(Ordering::Relaxed) {
             break;
         }
-        let mut dirs = Vec::new();
-        safe_dirs(&r, 4, &mut dirs);
-        for d in dirs {
-            if fs::read_dir(&d).map(|mut i| i.next().is_none()).unwrap_or(false) {
-                list.push(item(&d, 0, "Empty folder".into()));
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue, // no permission / vanished: not "empty"
+        };
+        let mut saw_entry = false;
+        for entry in entries {
+            if CANCEL.load(Ordering::Relaxed) {
+                break;
             }
-        }
-        for (f, _) in all_files(&r) {
-            let is_installer = f
-                .extension()
-                .map(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("msi"))
-                .unwrap_or(false);
-            if !is_installer {
+            // Any entry at all — hidden, system, link — means the folder
+            // is not empty (desktop.ini alone still counts).
+            saw_entry = true;
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let ft = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue; // never follow links/junctions
+            }
+            let path = entry.path();
+            let md = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if is_system_or_reparse(&md) {
                 continue;
             }
-            if let Ok(md) = fs::metadata(&f) {
-                let old = md
-                    .modified()
-                    .map(|t| t.elapsed().map(|d| d > Duration::from_secs(180 * 86400)).unwrap_or(false))
-                    .unwrap_or(false);
-                if old {
-                    list.push(item(&f, md.len(), "Old installer".into()));
+            if ft.is_dir() {
+                if depth < 64 && !protected_scan_dir(root, &path) {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file()
+                && md.modified().map(|t| is_old_installer(&path, t)).unwrap_or(false)
+            {
+                installers.push(item(&path, md.len(), "Old installer".into()));
+                // Keep memory bounded on a whole-PC scan; the per-group
+                // cap keeps only the biggest 200 installers anyway.
+                if installers.len() >= 1000 {
+                    installers.sort_by(|a, b| b.size.cmp(&a.size));
+                    installers.truncate(200);
                 }
             }
         }
+        // Truly empty: readable, zero entries, and never the drive root
+        // itself. Protected root folders are never pushed, so they can
+        // never be reported here either.
+        if !saw_entry && depth > 0 && !CANCEL.load(Ordering::Relaxed) {
+            empty.push(item(&dir, 0, "Empty folder".into()));
+            if empty.len() >= 1000 {
+                empty.sort_by(|a, b| a.path.cmp(&b.path));
+                empty.truncate(200);
+            }
+        }
     }
-    list.sort_by(|a, b| b.size.cmp(&a.size));
-    list.truncate(200);
-    list
+    (empty, installers)
+}
+fn leftovers_from(roots: &[PathBuf]) -> Vec<FileItem> {
+    // One thread per drive root: drives scan at the same time, exactly
+    // like Large/Duplicate. Per-group caps stay separate after merging.
+    let (empty, installers) = if roots.len() > 1 {
+        let per_root: Vec<(Vec<FileItem>, Vec<FileItem>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = roots
+                .iter()
+                .map(|r| scope.spawn(move || leftovers_one_root(r)))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        let mut empty = Vec::new();
+        let mut installers = Vec::new();
+        for (e, i) in per_root {
+            empty.extend(e);
+            installers.extend(i);
+        }
+        (empty, installers)
+    } else if let Some(root) = roots.first() {
+        leftovers_one_root(root)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    cap_leftovers(empty, installers)
+}
+fn leftovers() -> Vec<FileItem> {
+    CANCEL.store(false, Ordering::Relaxed);
+    // All available drives, all folders — same scope as Large/Duplicate
+    // (Nabin, 2026-12-17). Protected OS root folders stay excluded.
+    let roots = scan_roots();
+    log(&format!("Leftovers scan: {} drive(s), all folders", roots.len()));
+    leftovers_from(&roots)
 }
 
 // ---------------------------------------------------------------- schedule
@@ -1642,8 +1776,15 @@ fn apply_schedule(s: &Settings) {
         }
         cmd.args(&args).output()
     };
+    // Deleting a task that does not exist is success, not an error to
+    // retry (and log) on every save/startup.
+    let delete_missing = !s.schedule
+        && result.as_ref().map(|o| {
+            !o.status.success()
+                && String::from_utf8_lossy(&o.stderr).to_lowercase().contains("cannot find")
+        }).unwrap_or(false);
     match result {
-        Ok(o) if o.status.success() => {
+        Ok(o) if o.status.success() || delete_missing => {
             // Cache only on success, so a failed apply retries next save.
             if let Ok(mut last) = LAST.lock() {
                 *last = Some(sig);
@@ -1752,6 +1893,7 @@ async fn get_settings() -> Settings {
 }
 #[tauri::command]
 async fn set_settings(settings: Settings) -> Settings {
+    let settings = merge_settings_for_save(settings, &load_settings());
     save_settings(&settings);
     apply_schedule(&settings);
     settings
@@ -1884,15 +2026,30 @@ fn downloads_dir() -> PathBuf {
 
 #[tauri::command]
 fn save_licence() -> Result<String, String> {
-    let downloads = downloads_dir();
-    let dir = if downloads.is_dir() { downloads } else { home() };
-    let path = save_licence_to(&dir)?;
-    log(&format!("Licence saved to {}", path.display()));
-    Ok(path.to_string_lossy().into_owned())
+    // Try real Downloads first, then home, then Desktop — a redirected
+    // or unwritable Downloads must not silently lose the download.
+    let mut last_err = String::new();
+    for dir in [downloads_dir(), home(), home().join("Desktop")] {
+        match save_licence_to(&dir) {
+            Ok(path) => {
+                log(&format!("Licence saved to {}", path.display()));
+                return Ok(path.to_string_lossy().into_owned());
+            }
+            Err(e) => {
+                log(&format!("Licence save failed in {}: {}", dir.display(), e));
+                last_err = e;
+            }
+        }
+    }
+    Err(format!("Could not save the licence file: {}", last_err))
 }
 
 #[tauri::command]
 fn ui_ready() {
+    // Re-apply the schedule once at startup: if the task was deleted
+    // externally or the exe moved (portable), it self-heals instead of
+    // silently never running until a schedule field changes.
+    apply_schedule(&load_settings());
     log("Started OK");
 }
 
@@ -2365,6 +2522,86 @@ mod tests {
         assert!(!base.join("a").exists()); // empty chain gone
         assert!(base.join("keep").join("f.txt").exists()); // files untouched
         let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn leftovers_empty_folders_survive_installer_cap() {
+        // Regression: merged sort+truncate(200) dropped all 0-byte empty
+        // folders whenever >200 old installers existed.
+        let empty: Vec<FileItem> = (0..5)
+            .map(|i| item(Path::new(&format!("/x/empty{}", i)), 0, "Empty folder".into()))
+            .collect();
+        let inst: Vec<FileItem> = (0..300)
+            .map(|i| item(Path::new(&format!("/x/setup{}.exe", i)), 1000 + i, "Old installer".into()))
+            .collect();
+        let got = cap_leftovers(empty, inst);
+        assert_eq!(got.iter().filter(|i| i.extra == "Empty folder").count(), 5);
+        assert_eq!(got.iter().filter(|i| i.extra == "Old installer").count(), 200);
+        // Old-installer rule: installer extension + modified >180 days.
+        let old = std::time::SystemTime::now() - Duration::from_secs(181 * 86400);
+        let fresh = std::time::SystemTime::now() - Duration::from_secs(86400);
+        assert!(is_old_installer(Path::new("/x/Setup.EXE"), old));
+        assert!(is_old_installer(Path::new("/x/app.msix"), old));
+        assert!(!is_old_installer(Path::new("/x/Setup.exe"), fresh));
+        assert!(!is_old_installer(Path::new("/x/notes.txt"), old));
+    }
+    #[test]
+    fn leftovers_finds_deep_empty_only() {
+        let base = std::env::temp_dir().join(format!("wsb-left-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Empty folder deeper than the old depth-4 limit.
+        fs::create_dir_all(base.join("a/b/c/d/e/empty-deep")).unwrap();
+        fs::create_dir_all(base.join("has-hidden")).unwrap();
+        fs::write(base.join("has-hidden/desktop.ini"), b"x").unwrap();
+        fs::write(base.join("fresh-setup.exe"), b"x").unwrap();
+        CANCEL.store(false, Ordering::Relaxed);
+        let got = leftovers_from(std::slice::from_ref(&base));
+        let names: Vec<&str> = got.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"empty-deep"), "got {:?}", names);
+        assert!(!names.contains(&"has-hidden"));
+        assert!(!names.contains(&"fresh-setup.exe")); // fresh, not old
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn leftovers_scan_covers_all_drives_but_not_protected_root() {
+        let base = std::env::temp_dir().join(format!("wsb-left-drives-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Two "drives": protected OS folder at a root, same name nested in
+        // the user's own folders, and an empty folder on the other drive.
+        fs::create_dir_all(base.join("drive-e/Windows/empty-protected")).unwrap();
+        fs::create_dir_all(base.join("drive-e/Projects/Windows/empty-nested")).unwrap();
+        fs::create_dir_all(base.join("drive-g/deep/empty-g")).unwrap();
+        CANCEL.store(false, Ordering::Relaxed);
+        let roots = vec![base.join("drive-e"), base.join("drive-g")];
+        let got = leftovers_from(&roots);
+        let names: Vec<&str> = got.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"empty-nested"), "got {:?}", names);
+        assert!(names.contains(&"empty-g"), "got {:?}", names);
+        assert!(!names.contains(&"empty-protected"), "got {:?}", names);
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn final_batch_regressions() {
+        // Settings save never rolls back clean bookkeeping.
+        let mut incoming = Settings::default();
+        incoming.freed_total = 10;
+        incoming.last_clean = "Never".into();
+        let mut disk = Settings::default();
+        disk.freed_total = 999;
+        disk.last_clean = "17 Dec 2026".into();
+        let merged = merge_settings_for_save(incoming, &disk);
+        assert_eq!(merged.freed_total, 999);
+        assert_eq!(merged.last_clean, "17 Dec 2026");
+        // Overlapping roots never double-count a file.
+        let dup = vec![
+            (PathBuf::from(r"C:\Cache\a.bin"), 5),
+            (PathBuf::from(r"c:\cache\A.BIN"), 5),
+            (PathBuf::from(r"C:\Cache\b.bin"), 7),
+        ];
+        assert_eq!(dedupe_files(dup).len(), 2);
+        // Stale/cancelled scans never repopulate the cache.
+        assert!(scan_cacheable(3, 3, false));
+        assert!(!scan_cacheable(3, 4, false)); // clean invalidated mid-scan
+        assert!(!scan_cacheable(3, 3, true)); // cancelled
     }
     #[test]
     fn defaults_safe() {
