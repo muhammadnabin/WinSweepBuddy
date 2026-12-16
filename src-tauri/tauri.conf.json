@@ -35,11 +35,12 @@
   },
   "bundle": {
     "active": true,
-    "copyright": "Free to use \u00b7 \u00a9 2026 Muhammad Nabin \u00b7 All rights reserved",
+    "copyright": "Free to use · © 2026 Muhammad Nabin · All rights reserved",
     "icon": [
-      "icons/icon.ico"
+      "icons/icon.ico",
+      "icons/icon.png"
     ],
-    "longDescription": "Win Sweep Buddy Mark 1.0.0 \u2014 safe one-click Windows 11 cleaner. Whitelist-only paths, cache-only browser cleaning, honest freed/skipped report. Crafted by Muhammad Nabin.",
+    "longDescription": "Win Sweep Buddy Mark 1.0.0 — safe one-click Windows 11 cleaner. Whitelist-only paths, cache-only browser cleaning, honest freed/skipped report. Crafted by Muhammad Nabin.",
     "publisher": "Muhammad Nabin",
     "shortDescription": "Safe Windows 11 cleaner",
     "targets": [
@@ -50,7 +51,12 @@
         "installMode": "currentUser",
         "languages": [
           "English"
-        ]
+        ],
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "icons/header.bmp",
+        "sidebarImage": "icons/sidebar.bmp",
+        "uninstallerHeaderImage": "icons/header.bmp"
       }
     }
   },
