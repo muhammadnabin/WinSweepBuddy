@@ -1,0 +1,150 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build, test and smoke (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      # Binary assets (fonts, logo, app icon) are committed as .b64 text;
+      # decode each one next to its source, e.g. icon.ico.b64 -> icon.ico.
+      - name: Decode binary assets (.b64)
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -File -Filter *.b64 |
+            Where-Object { $_.FullName -notmatch '\\(node_modules|target|dist)\\' }
+          if (-not $files) { throw "No .b64 assets found" }
+          foreach ($file in $files) {
+            $out = $file.FullName -replace '\.b64$', ''
+            $base64 = (Get-Content -Raw $file.FullName) -replace '\s', ''
+            [IO.File]::WriteAllBytes($out, [Convert]::FromBase64String($base64))
+            Write-Host "Decoded $($file.FullName) -> $out ($((Get-Item $out).Length) bytes)"
+          }
+          if (-not (Test-Path "src-tauri/icons/icon.ico")) {
+            throw "src-tauri/icons/icon.ico missing after decode"
+          }
+
+      # No package-lock.json is committed, so install instead of npm ci.
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build frontend (type-check + Vite)
+        run: npm run build
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Build Tauri release (NSIS installer)
+        run: npm run tauri -- build --bundles nsis
+
+      # Launch the release exe with the app's built-in --smoke-ui flag:
+      # it logs "Started OK" once the UI reports ready, then
+      # "SMOKE UI OK" and exits 0 after ~10 seconds.
+      - name: Smoke test release build
+        shell: pwsh
+        run: |
+          $exe = Get-Item "src-tauri/target/release/win-sweep-buddy.exe" -ErrorAction SilentlyContinue
+          if (-not $exe) {
+            $exe = Get-ChildItem "src-tauri/target/release" -File -Filter *.exe |
+              Select-Object -First 1
+          }
+          $installer = Get-ChildItem "src-tauri/target/release/bundle/nsis" -File -Filter *-setup.exe -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $exe) { throw "Release exe not found in src-tauri/target/release" }
+          if (-not $installer) { throw "NSIS installer not found in src-tauri/target/release/bundle/nsis" }
+          foreach ($artifact in @($exe, $installer)) {
+            if ($artifact.Length -le 0) { throw "$($artifact.FullName) is empty" }
+            $hash = (Get-FileHash $artifact.FullName -Algorithm SHA256).Hash
+            Write-Host "$($artifact.Name)  $($artifact.Length) bytes  SHA256 $hash"
+          }
+          $log = Join-Path $env:LOCALAPPDATA "WinSweepBuddy\logs\winsweep.log"
+          if (Test-Path $log) { Remove-Item $log -Force }
+          $process = Start-Process -FilePath $exe.FullName -ArgumentList "--smoke-ui" -PassThru
+          if (-not $process.WaitForExit(90000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw "Smoke test timed out after 90 seconds"
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "Smoke test exited with code $($process.ExitCode)"
+          }
+          if (-not (Test-Path $log)) { throw "Smoke log not found at $log" }
+          $logText = Get-Content -Raw $log
+          Write-Host $logText
+          if ($logText -notmatch "Started OK") {
+            throw "Frontend did not report ready ('Started OK' missing from log)"
+          }
+          if ($logText -notmatch "SMOKE UI OK") {
+            throw "'SMOKE UI OK' missing from log"
+          }
+          "Smoke test passed: $($installer.Name) ($($installer.Length) bytes)" |
+            Out-File -Append $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinSweepBuddy-windows-nsis
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download NSIS installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: WinSweepBuddy-windows-nsis
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -lh release-assets
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/*-setup.exe \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release-assets/*-setup.exe \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Win Sweep Buddy $TAG" \
+              --generate-notes
+          fi
