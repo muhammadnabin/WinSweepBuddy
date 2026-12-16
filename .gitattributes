@@ -1,0 +1,7 @@
+*.b64 linguist-generated=true
+package-lock.json linguist-generated=true
+src-tauri/Cargo.lock linguist-generated=true
+*.cs linguist-detectable=false
+*.csproj linguist-detectable=false
+*.xaml linguist-detectable=false
+*.iss linguist-detectable=false

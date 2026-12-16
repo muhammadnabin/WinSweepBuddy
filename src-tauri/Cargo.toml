@@ -1,0 +1,26 @@
+[package]
+name = "win-sweep-buddy"
+version = "1.0.0"
+description = "Win Sweep Buddy — safe Windows 11 cleaner by Muhammad Nabin"
+authors = ["Muhammad Nabin"]
+edition = "2021"
+
+[lib]
+name = "win_sweep_buddy_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

@@ -1,0 +1,1107 @@
+// Win Sweep Buddy — Rust backend (Tauri 2).
+// Safe whitelist-only cleaning. Browser cleaning is cache-only: never
+// cookies, logins or passwords. Locked/in-use files are skipped and
+// honestly reported, never counted as freed.
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
+
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+// ---------------------------------------------------------------- settings
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Settings {
+    pub toggles: HashMap<String, bool>,
+    pub browsers: HashMap<String, bool>,
+    pub reminder: bool,
+    pub schedule: bool,
+    pub repeat: String, // Daily | Weekly
+    pub day: String,    // Sun..Sat
+    pub time: String,   // "10:00 AM"
+    pub runs: String,   // Quick Clean | Deep Scan
+    pub lang: String,   // EN | BN
+    pub sound: bool,
+    pub last_clean: String,
+    pub freed_total: u64,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            toggles: HashMap::new(),
+            browsers: HashMap::new(),
+            reminder: true,
+            schedule: false,
+            repeat: "Weekly".into(),
+            day: "Sun".into(),
+            time: "10:00 AM".into(),
+            runs: "Quick Clean".into(),
+            lang: "EN".into(),
+            sound: true,
+            last_clean: "Never".into(),
+            freed_total: 0,
+        }
+    }
+}
+
+fn app_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("WinSweepBuddy")
+}
+fn log_file() -> PathBuf {
+    app_dir().join("logs").join("winsweep.log")
+}
+pub fn log(msg: &str) {
+    let f = log_file();
+    if let Some(p) = f.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let stamp = chrono_stamp();
+    use std::io::Write;
+    if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let _ = writeln!(fh, "{} {}", stamp, msg);
+    }
+}
+fn chrono_stamp() -> String {
+    // Seconds since epoch -> civil date/time (UTC+6 Dhaka display is not
+    // critical for the log; local offset applied from TZ-less arithmetic).
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + 6 * 3600;
+    let (days, tod) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        y,
+        m,
+        d,
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+fn load_settings() -> Settings {
+    let f = app_dir().join("settings.json");
+    fs::read_to_string(&f)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+fn save_settings(s: &Settings) {
+    let _ = fs::create_dir_all(app_dir());
+    if let Ok(j) = serde_json::to_string_pretty(s) {
+        let _ = fs::write(app_dir().join("settings.json"), j);
+    }
+}
+
+// ---------------------------------------------------------------- categories
+#[derive(Serialize, Clone)]
+pub struct Cat {
+    pub id: String,
+    pub en: String,
+    pub bn: String,
+    pub desc_en: String,
+    pub desc_bn: String,
+    pub default_on: bool,
+    pub careful: bool,
+}
+fn cat(id: &str, en: &str, bn: &str, de: &str, db: &str, on: bool, careful: bool) -> Cat {
+    Cat {
+        id: id.into(),
+        en: en.into(),
+        bn: bn.into(),
+        desc_en: de.into(),
+        desc_bn: db.into(),
+        default_on: on,
+        careful,
+    }
+}
+pub fn quick_cats() -> Vec<Cat> {
+    vec![
+        cat("recycle", "Recycle Bin", "রিসাইকেল বিন", "Empty the Recycle Bin", "রিসাইকেল বিন খালি করুন", false, false),
+        cat("temp", "Temporary Files", "টেম্পোরারি ফাইল", "temp, %temp% and Prefetch (old .pf only)", "temp, %temp% ও Prefetch (শুধু পুরনো .pf)", true, false),
+        cat("browser", "Browser Cache", "ব্রাউজার ক্যাশ", "Cache only — never cookies or logins", "শুধু ক্যাশ — কুকি বা লগইন নয়", true, false),
+        cat("thumb", "Thumbnail Cache", "থাম্বনেইল ক্যাশ", "Explorer thumbnail and icon cache", "Explorer থাম্বনেইল ও আইকন ক্যাশ", true, false),
+        cat("logs", "System Logs & Reports", "সিস্টেম লগ ও রিপোর্ট", "Crash reports and old logs", "ক্র্যাশ রিপোর্ট ও পুরনো লগ", true, false),
+        cat("privacy", "Privacy Traces", "প্রাইভেসি ট্রেস", "Recent/search history, unpinned shortcuts only", "Recent/search history, শুধু unpinned shortcut", true, false),
+    ]
+}
+pub fn deep_cats() -> Vec<Cat> {
+    vec![
+        cat("wu", "Windows Update Cache", "Windows Update ক্যাশ", "Downloaded update files", "ডাউনলোড করা update ফাইল", true, false),
+        cat("winold", "Previous Windows (Windows.old)", "আগের Windows (Windows.old)", "Old Windows installation", "পুরনো Windows ইনস্টলেশন", false, true),
+        cat("dumps", "Crash Dumps & Memory Files", "ক্র্যাশ ডাম্প ও মেমরি ফাইল", "Dump and error-report files", "ডাম্প ও error-report ফাইল", true, false),
+        cat("dx", "DirectX Shader Cache", "DirectX Shader ক্যাশ", "Shader cache, rebuilt automatically", "Shader ক্যাশ, নিজে আবার তৈরি হয়", true, false),
+        cat("delivery", "Delivery Optimization Files", "Delivery Optimization ফাইল", "Windows update delivery cache", "Windows update delivery ক্যাশ", true, false),
+        cat("ram", "RAM / Standby Memory", "RAM / Standby মেমরি", "Release standby memory, apps stay open", "Standby মেমরি ছাড়ুন, অ্যাপ খোলা থাকে", true, false),
+    ]
+}
+
+// ---------------------------------------------------------------- paths
+fn env_path(key: &str) -> PathBuf {
+    std::env::var_os(key).map(PathBuf::from).unwrap_or_default()
+}
+fn local() -> PathBuf { env_path("LOCALAPPDATA") }
+fn roaming() -> PathBuf { env_path("APPDATA") }
+fn windir() -> PathBuf {
+    let w = env_path("WINDIR");
+    if w.as_os_str().is_empty() { PathBuf::from(r"C:\Windows") } else { w }
+}
+fn home() -> PathBuf { env_path("USERPROFILE") }
+
+fn walk_files(root: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+    if depth > 40 || CANCEL.load(Ordering::Relaxed) {
+        return;
+    }
+    let md = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if md.file_type().is_symlink() {
+        return; // never follow links/junctions while cleaning
+    }
+    if md.is_file() {
+        out.push(root.to_path_buf());
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(root) {
+        for e in rd.flatten() {
+            walk_files(&e.path(), out, depth + 1);
+        }
+    }
+}
+fn all_files(root: &Path) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    walk_files(root, &mut v, 0);
+    v
+}
+fn dir_size(p: &Path) -> u64 {
+    all_files(p)
+        .iter()
+        .map(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0))
+        .sum()
+}
+fn safe_dirs(root: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.push(p.clone());
+                safe_dirs(&p, depth - 1, out);
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct BrowserInfo {
+    pub name: String,
+    pub size: u64,
+    #[serde(skip)]
+    pub paths: Vec<PathBuf>,
+}
+pub fn browsers() -> Vec<BrowserInfo> {
+    let defs: Vec<(&str, PathBuf)> = vec![
+        ("Chrome", local().join(r"Google\Chrome\User Data")),
+        ("Edge", local().join(r"Microsoft\Edge\User Data")),
+        ("Firefox", roaming().join(r"Mozilla\Firefox\Profiles")),
+        ("Brave", local().join(r"BraveSoftware\Brave-Browser\User Data")),
+        ("Opera", roaming().join(r"Opera Software\Opera Stable")),
+    ];
+    let cache_names = ["Cache", "Code Cache", "GPUCache", "cache2", "ShaderCache", "GrShaderCache"];
+    let mut list = Vec::new();
+    for (name, root) in defs {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut dirs = Vec::new();
+        safe_dirs(&root, 3, &mut dirs);
+        let paths: Vec<PathBuf> = dirs
+            .into_iter()
+            .filter(|d| {
+                d.file_name()
+                    .map(|n| cache_names.iter().any(|c| n.eq_ignore_ascii_case(c)))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if !paths.is_empty() {
+            let size = paths.iter().map(|p| dir_size(p)).sum();
+            list.push(BrowserInfo { name: name.into(), size, paths });
+        }
+    }
+    list
+}
+
+fn temp_paths() -> Vec<PathBuf> {
+    let mut v = vec![
+        std::env::temp_dir(),
+        local().join("Temp"),
+        windir().join("Temp"),
+        windir().join("Prefetch"),
+    ];
+    for key in ["TEMP", "TMP"] {
+        let e = env_path(key);
+        if !e.as_os_str().is_empty() {
+            v.push(e);
+        }
+    }
+    // %prefetch% is not a standard Windows variable; it means
+    // C:\Windows\Prefetch, included explicitly above.
+    let mut seen = HashSet::new();
+    v.retain(|p| seen.insert(p.to_string_lossy().to_lowercase()));
+    v
+}
+fn is_old_prefetch(f: &Path) -> bool {
+    let s = f.to_string_lossy().to_lowercase();
+    if !s.contains("\\prefetch\\") {
+        return true; // not a prefetch file: normal temp rules
+    }
+    let is_pf = f
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("pf"))
+        .unwrap_or(false);
+    if !is_pf {
+        return false;
+    }
+    fs::metadata(f)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|d| d > Duration::from_secs(7 * 86400)).unwrap_or(false))
+        .unwrap_or(false)
+}
+fn thumb_files() -> Vec<PathBuf> {
+    let d = local().join(r"Microsoft\Windows\Explorer");
+    let mut v = Vec::new();
+    if let Ok(rd) = fs::read_dir(&d) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if (n.starts_with("thumbcache_") || n.starts_with("iconcache_")) && n.ends_with(".db") {
+                v.push(e.path());
+            }
+        }
+    }
+    v
+}
+fn paths_for(id: &str, s: &Settings) -> Vec<PathBuf> {
+    match id {
+        "temp" => temp_paths(),
+        "thumb" => vec![local().join(r"Microsoft\Windows\Explorer")],
+        "logs" => vec![
+            local().join(r"Microsoft\Windows\WER"),
+            windir().join("Logs"),
+            windir().join("Minidump"),
+        ],
+        "privacy" => vec![roaming().join(r"Microsoft\Windows\Recent")],
+        "wu" => vec![windir().join(r"SoftwareDistribution\Download")],
+        "winold" => {
+            let root = windir()
+                .ancestors()
+                .last()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from(r"C:\"));
+            vec![root.join("Windows.old")]
+        }
+        "dumps" => vec![
+            windir().join("Minidump"),
+            local().join("CrashDumps"),
+            windir().join("LiveKernelReports"),
+        ],
+        "dx" => vec![
+            local().join("D3DSCache"),
+            local().join(r"Microsoft\DirectX Shader Cache"),
+        ],
+        "delivery" => vec![
+            windir().join(r"SoftwareDistribution\DeliveryOptimization"),
+            windir().join(r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization"),
+        ],
+        "browser" => browsers()
+            .into_iter()
+            .filter(|b| s.browsers.get(&b.name).copied().unwrap_or(true))
+            .flat_map(|b| b.paths)
+            .collect(),
+        _ => vec![],
+    }
+}
+fn files_for(id: &str, s: &Settings) -> Vec<PathBuf> {
+    if id == "thumb" {
+        return thumb_files();
+    }
+    let mut files: Vec<PathBuf> = paths_for(id, s).iter().flat_map(|p| all_files(p)).collect();
+    if id == "privacy" {
+        // Unpinned Quick Access / Recent shortcuts only; pinned items live in
+        // AutomaticDestinations and are never touched, originals stay.
+        files.retain(|f| {
+            f.extension().map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false)
+        });
+    }
+    if id == "temp" {
+        files.retain(|f| is_old_prefetch(f));
+    }
+    files
+}
+fn size_for(id: &str, s: &Settings) -> u64 {
+    match id {
+        "recycle" => recycle_size(),
+        "ram" => standby_bytes(),
+        _ => files_for(id, s)
+            .iter()
+            .map(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0))
+            .sum(),
+    }
+}
+pub fn fmt(b: u64) -> String {
+    const GB: u64 = 1 << 30;
+    const MB: u64 = 1 << 20;
+    const KB: u64 = 1 << 10;
+    if b >= GB {
+        format!("{:.2} GB", b as f64 / GB as f64)
+    } else if b >= MB {
+        format!("{:.0} MB", b as f64 / MB as f64)
+    } else if b >= KB {
+        format!("{:.0} KB", b as f64 / KB as f64)
+    } else {
+        format!("{} B", b)
+    }
+}
+
+// ---------------------------------------------------------------- Windows FFI
+#[cfg(windows)]
+mod win {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    pub struct MemoryStatusEx {
+        pub dw_length: u32,
+        pub dw_memory_load: u32,
+        pub ull_total_phys: u64,
+        pub ull_avail_phys: u64,
+        pub ull_total_page_file: u64,
+        pub ull_avail_page_file: u64,
+        pub ull_total_virtual: u64,
+        pub ull_avail_virtual: u64,
+        pub ull_avail_extended_virtual: u64,
+    }
+    #[repr(C)]
+    pub struct QueryRbInfo {
+        pub cb_size: u32,
+        pub i64_size: i64,
+        pub i64_num_items: i64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Luid {
+        pub low: u32,
+        pub high: i32,
+    }
+    #[repr(C)]
+    pub struct TokenPrivileges {
+        pub count: u32,
+        pub luid: Luid,
+        pub attr: u32,
+    }
+    pub fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+    extern "system" {
+        pub fn GlobalMemoryStatusEx(m: *mut MemoryStatusEx) -> i32;
+        pub fn SHQueryRecycleBinW(root: *const u16, info: *mut QueryRbInfo) -> i32;
+        pub fn SHEmptyRecycleBinW(hwnd: isize, root: *const u16, flags: u32) -> i32;
+        pub fn NtSetSystemInformation(cls: i32, info: *mut i32, len: u32) -> i32;
+        pub fn GetCurrentProcess() -> isize;
+        pub fn OpenProcessToken(proc: isize, access: u32, token: *mut isize) -> i32;
+        pub fn LookupPrivilegeValueW(sys: *const u16, name: *const u16, luid: *mut Luid) -> i32;
+        pub fn AdjustTokenPrivileges(
+            token: isize,
+            disable: i32,
+            state: *mut TokenPrivileges,
+            len: u32,
+            prev: *mut u8,
+            ret: *mut u32,
+        ) -> i32;
+        pub fn GetLogicalDrives() -> u32;
+        pub fn GetDriveTypeW(root: *const u16) -> u32;
+        pub fn GetDiskFreeSpaceExW(
+            root: *const u16,
+            free_avail: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    // Performance Data Helper lives in pdh.lib, which Rust does not link by
+    // default on Windows — without this the MSVC link fails with LNK2019
+    // unresolved externals for every Pdh* symbol.
+    #[link(name = "pdh")]
+    extern "system" {
+        pub fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut isize) -> i32;
+        pub fn PdhAddEnglishCounterW(query: isize, path: *const u16, user: usize, counter: *mut isize) -> i32;
+        pub fn PdhCollectQueryData(query: isize) -> i32;
+        pub fn PdhGetFormattedCounterValue(counter: isize, format: u32, ty: *mut u32, value: *mut PdhValue) -> i32;
+        pub fn PdhCloseQuery(query: isize) -> i32;
+    }
+    #[repr(C)]
+    pub struct PdhValue {
+        pub c_status: u32,
+        pub _pad: u32,
+        pub large: i64,
+    }
+}
+#[cfg(windows)]
+fn recycle_size() -> u64 {
+    unsafe {
+        let mut info = win::QueryRbInfo {
+            cb_size: std::mem::size_of::<win::QueryRbInfo>() as u32,
+            i64_size: 0,
+            i64_num_items: 0,
+        };
+        if win::SHQueryRecycleBinW(std::ptr::null(), &mut info) == 0 {
+            info.i64_size.max(0) as u64
+        } else {
+            0
+        }
+    }
+}
+#[cfg(not(windows))]
+fn recycle_size() -> u64 { 0 }
+#[cfg(windows)]
+fn empty_recycle() -> bool {
+    unsafe { win::SHEmptyRecycleBinW(0, std::ptr::null(), 0x1 | 0x2 | 0x4) == 0 }
+}
+#[cfg(not(windows))]
+fn empty_recycle() -> bool { false }
+
+#[cfg(windows)]
+fn ram() -> (u64, u64, u32) {
+    unsafe {
+        let mut m = win::MemoryStatusEx {
+            dw_length: std::mem::size_of::<win::MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        win::GlobalMemoryStatusEx(&mut m);
+        let total = m.ull_total_phys;
+        let used = total.saturating_sub(m.ull_avail_phys);
+        let pct = if total > 0 { (used * 100 / total) as u32 } else { 0 };
+        (used, total, pct)
+    }
+}
+#[cfg(not(windows))]
+fn ram() -> (u64, u64, u32) { (0, 0, 0) }
+
+#[cfg(windows)]
+fn perf_counter(path: &str) -> u64 {
+    unsafe {
+        let mut query: isize = 0;
+        if win::PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+            return 0;
+        }
+        let mut counter: isize = 0;
+        let w = win::wide(path);
+        let mut val = 0u64;
+        if win::PdhAddEnglishCounterW(query, w.as_ptr(), 0, &mut counter) == 0
+            && win::PdhCollectQueryData(query) == 0
+        {
+            let mut v = win::PdhValue { c_status: 0, _pad: 0, large: 0 };
+            // PDH_FMT_LARGE = 0x00000400
+            if win::PdhGetFormattedCounterValue(counter, 0x400, std::ptr::null_mut(), &mut v) == 0 {
+                val = v.large.max(0) as u64;
+            }
+        }
+        win::PdhCloseQuery(query);
+        val
+    }
+}
+#[cfg(windows)]
+fn standby_bytes() -> u64 {
+    perf_counter(r"\Memory\Standby Cache Normal Priority Bytes")
+        + perf_counter(r"\Memory\Standby Cache Reserve Bytes")
+}
+#[cfg(not(windows))]
+fn standby_bytes() -> u64 { 0 }
+
+#[cfg(windows)]
+fn purge_standby() -> bool {
+    unsafe {
+        let mut token: isize = 0;
+        if win::OpenProcessToken(win::GetCurrentProcess(), 0x28, &mut token) != 0 {
+            let name = win::wide("SeProfileSingleProcessPrivilege");
+            let mut luid = win::Luid { low: 0, high: 0 };
+            if win::LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) != 0 {
+                let mut tp = win::TokenPrivileges { count: 1, luid, attr: 2 };
+                win::AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &mut tp,
+                    std::mem::size_of::<win::TokenPrivileges>() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        // SystemMemoryListInformation = 80, MemoryPurgeStandbyList = 4.
+        // Releases standby cache only; apps and files stay open.
+        let mut cmd: i32 = 4;
+        win::NtSetSystemInformation(80, &mut cmd, 4) == 0
+    }
+}
+#[cfg(not(windows))]
+fn purge_standby() -> bool { false }
+
+#[derive(Serialize)]
+pub struct Drive {
+    pub name: String,
+    pub total: u64,
+    pub free: u64,
+    pub used_pct: u32,
+    pub healthy: bool,
+}
+#[cfg(windows)]
+fn drives() -> Vec<Drive> {
+    let mut out = Vec::new();
+    unsafe {
+        let mask = win::GetLogicalDrives();
+        for i in 0..26 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i as u8) as char;
+            let root = format!("{}:\\", letter);
+            let w = win::wide(&root);
+            if win::GetDriveTypeW(w.as_ptr()) != 3 {
+                continue; // DRIVE_FIXED only
+            }
+            let (mut free_avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
+            if win::GetDiskFreeSpaceExW(w.as_ptr(), &mut free_avail, &mut total, &mut total_free) == 0
+                || total == 0
+            {
+                continue;
+            }
+            let pct = ((total - free_avail) * 100 / total) as u32;
+            out.push(Drive {
+                name: format!("{}:", letter),
+                total,
+                free: free_avail,
+                used_pct: pct,
+                healthy: pct < 90,
+            });
+        }
+    }
+    out
+}
+#[cfg(not(windows))]
+fn drives() -> Vec<Drive> { vec![] }
+
+// ---------------------------------------------------------------- scan/clean
+#[derive(Serialize)]
+pub struct ScanResult {
+    pub sizes: HashMap<String, u64>,
+    pub browsers: Vec<BrowserInfo>,
+    pub ram_used: u64,
+    pub ram_total: u64,
+    pub ram_pct: u32,
+    pub drives: Vec<Drive>,
+}
+fn do_scan() -> ScanResult {
+    CANCEL.store(false, Ordering::Relaxed);
+    let s = load_settings();
+    let mut sizes = HashMap::new();
+    for c in quick_cats().into_iter().chain(deep_cats()) {
+        sizes.insert(c.id.clone(), size_for(&c.id, &s));
+    }
+    let (ram_used, ram_total, ram_pct) = ram();
+    ScanResult {
+        sizes,
+        browsers: browsers(),
+        ram_used,
+        ram_total,
+        ram_pct,
+        drives: drives(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct CleanReport {
+    pub freed: u64,
+    pub skipped: u64,
+    pub skipped_files: u32,
+    pub notes: Vec<String>,
+    pub cancelled: bool,
+}
+fn do_clean(cats: &[Cat], s: &mut Settings) -> CleanReport {
+    CANCEL.store(false, Ordering::Relaxed);
+    let (mut freed, mut skipped, mut skip_files) = (0u64, 0u64, 0u32);
+    let mut notes = Vec::new();
+    for c in cats {
+        if CANCEL.load(Ordering::Relaxed) {
+            break;
+        }
+        let on = s.toggles.get(&c.id).copied().unwrap_or(c.default_on);
+        if !on {
+            continue;
+        }
+        if c.id == "recycle" {
+            let sz = recycle_size();
+            if empty_recycle() {
+                freed += sz;
+                notes.push(format!("Recycle Bin: {}", fmt(sz)));
+            } else {
+                skipped += sz;
+                skip_files += 1;
+                notes.push("Recycle Bin skipped".into());
+            }
+            continue;
+        }
+        if c.id == "ram" {
+            let sz = standby_bytes();
+            if purge_standby() {
+                freed += sz;
+                notes.push(format!("Standby memory released: {}", fmt(sz)));
+            } else {
+                notes.push("Standby memory: needs administrator rights, skipped".into());
+            }
+            continue;
+        }
+        let files = files_for(&c.id, s);
+        let (mut cf, mut cs, mut cn) = (0u64, 0u64, 0u32);
+        for f in &files {
+            if CANCEL.load(Ordering::Relaxed) {
+                break;
+            }
+            let len = fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+            // Clear read-only so cache files can go; locked files fail here
+            // and are reported as skipped, never as freed.
+            if let Ok(md) = fs::metadata(f) {
+                let mut perm = md.permissions();
+                perm.set_readonly(false);
+                let _ = fs::set_permissions(f, perm);
+            }
+            match fs::remove_file(f) {
+                Ok(_) => cf += len,
+                Err(_) => {
+                    cs += len;
+                    cn += 1;
+                }
+            }
+        }
+        freed += cf;
+        skipped += cs;
+        skip_files += cn;
+        notes.push(format!(
+            "{}: freed {}{}",
+            c.en,
+            fmt(cf),
+            if cn > 0 { format!(" · skipped {} locked ({})", cn, fmt(cs)) } else { String::new() }
+        ));
+    }
+    let cancelled = CANCEL.load(Ordering::Relaxed);
+    s.last_clean = last_clean_stamp();
+    s.freed_total += freed;
+    save_settings(s);
+    log(&format!(
+        "Clean freed={} skipped={} files={} cancelled={} | {}",
+        freed,
+        skipped,
+        skip_files,
+        cancelled,
+        notes.join("; ")
+    ));
+    CleanReport { freed, skipped, skipped_files: skip_files, notes, cancelled }
+}
+fn last_clean_stamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + 6 * 3600;
+    let (days, tod) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let (y, m, d) = civil_from_days(days);
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let (h24, min) = (tod / 3600, (tod % 3600) / 60);
+    let (h12, ap) = if h24 == 0 {
+        (12, "AM")
+    } else if h24 < 12 {
+        (h24, "AM")
+    } else if h24 == 12 {
+        (12, "PM")
+    } else {
+        (h24 - 12, "PM")
+    };
+    format!("{:02} {} {}, {}:{:02} {}", d, MONTHS[(m - 1) as usize], y, h12, min, ap)
+}
+
+// ---------------------------------------------------------------- file review
+#[derive(Serialize)]
+pub struct FileItem {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub extra: String,
+}
+fn user_roots() -> Vec<PathBuf> {
+    ["Downloads", "Documents", "Desktop", "Pictures", "Videos"]
+        .iter()
+        .map(|n| home().join(n))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+fn item(p: &Path, size: u64, extra: String) -> FileItem {
+    FileItem {
+        name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        path: p.to_string_lossy().into_owned(),
+        size,
+        extra,
+    }
+}
+fn large_files() -> Vec<FileItem> {
+    CANCEL.store(false, Ordering::Relaxed);
+    let mut list = Vec::new();
+    for r in user_roots() {
+        for f in all_files(&r) {
+            if let Ok(md) = fs::metadata(&f) {
+                if md.len() >= (1 << 30) {
+                    let ext = f
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_uppercase())
+                        .unwrap_or_default();
+                    list.push(item(&f, md.len(), ext));
+                }
+            }
+        }
+    }
+    list.sort_by(|a, b| b.size.cmp(&a.size));
+    list.truncate(100);
+    list
+}
+fn duplicate_files() -> Vec<FileItem> {
+    CANCEL.store(false, Ordering::Relaxed);
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    for r in user_roots() {
+        for f in all_files(&r) {
+            if let Ok(md) = fs::metadata(&f) {
+                if md.len() >= (1 << 20) {
+                    by_size.entry(md.len()).or_default().push(f);
+                }
+            }
+        }
+    }
+    let mut list = Vec::new();
+    for (size, group) in by_size.into_iter().filter(|(_, g)| g.len() > 1) {
+        if CANCEL.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for f in group {
+            if let Ok(mut fh) = fs::File::open(&f) {
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 65536];
+                let mut ok = true;
+                loop {
+                    match fh.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => hasher.update(&buf[..n]),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    by_hash
+                        .entry(format!("{:x}", hasher.finalize()))
+                        .or_default()
+                        .push(f);
+                }
+            }
+        }
+        for (_, copies) in by_hash.into_iter().filter(|(_, g)| g.len() > 1) {
+            let n = copies.len();
+            for f in copies {
+                list.push(item(&f, size, format!("{} copies", n)));
+            }
+        }
+    }
+    list.sort_by(|a, b| b.size.cmp(&a.size));
+    list.truncate(200);
+    list
+}
+fn leftovers() -> Vec<FileItem> {
+    CANCEL.store(false, Ordering::Relaxed);
+    let mut list = Vec::new();
+    for r in user_roots() {
+        let mut dirs = Vec::new();
+        safe_dirs(&r, 4, &mut dirs);
+        for d in dirs {
+            if fs::read_dir(&d).map(|mut i| i.next().is_none()).unwrap_or(false) {
+                list.push(item(&d, 0, "Empty folder".into()));
+            }
+        }
+        for f in all_files(&r) {
+            let is_installer = f
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("msi"))
+                .unwrap_or(false);
+            if !is_installer {
+                continue;
+            }
+            if let Ok(md) = fs::metadata(&f) {
+                let old = md
+                    .modified()
+                    .map(|t| t.elapsed().map(|d| d > Duration::from_secs(180 * 86400)).unwrap_or(false))
+                    .unwrap_or(false);
+                if old {
+                    list.push(item(&f, md.len(), "Old installer".into()));
+                }
+            }
+        }
+    }
+    list.sort_by(|a, b| b.size.cmp(&a.size));
+    list.truncate(200);
+    list
+}
+
+// ---------------------------------------------------------------- schedule
+fn apply_schedule(s: &Settings) {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let result = if !s.schedule {
+        Command::new("schtasks")
+            .args(["/Delete", "/TN", "WinSweepBuddy", "/F"])
+            .output()
+    } else {
+        let t = to_24h(&s.time);
+        let tr = format!("\"{}\" --scheduled-clean", exe);
+        let mut args = vec![
+            "/Create".into(),
+            "/TN".into(),
+            "WinSweepBuddy".into(),
+            "/TR".into(),
+            tr,
+            "/ST".into(),
+            t,
+            "/F".into(),
+        ];
+        if s.repeat == "Daily" {
+            args.extend(["/SC".into(), "DAILY".into()]);
+        } else {
+            args.extend(["/SC".into(), "WEEKLY".into(), "/D".into(), s.day.to_uppercase()]);
+        }
+        Command::new("schtasks").args(&args).output()
+    };
+    match result {
+        Ok(o) if o.status.success() => log("Schedule applied"),
+        Ok(o) => log(&format!(
+            "Schedule error: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => log(&format!("Schedule error {}", e)),
+    }
+}
+fn to_24h(t: &str) -> String {
+    // "10:00 AM" -> "10:00", "7:30 PM" -> "19:30"
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    if parts.len() != 2 {
+        return "10:00".into();
+    }
+    let hm: Vec<&str> = parts[0].split(':').collect();
+    if hm.len() != 2 {
+        return "10:00".into();
+    }
+    let mut h: i32 = hm[0].parse().unwrap_or(10);
+    let m: i32 = hm[1].parse().unwrap_or(0);
+    if parts[1].eq_ignore_ascii_case("PM") && h < 12 {
+        h += 12;
+    }
+    if parts[1].eq_ignore_ascii_case("AM") && h == 12 {
+        h = 0;
+    }
+    format!("{:02}:{:02}", h, m)
+}
+fn open_location(path: &str) {
+    let _ = Command::new("explorer.exe")
+        .arg(format!("/select,{}", path))
+        .spawn();
+}
+
+// ---------------------------------------------------------------- commands
+#[tauri::command]
+async fn get_settings() -> Settings {
+    load_settings()
+}
+#[tauri::command]
+async fn set_settings(settings: Settings) -> Settings {
+    save_settings(&settings);
+    apply_schedule(&settings);
+    settings
+}
+#[tauri::command]
+async fn categories() -> serde_json::Value {
+    serde_json::json!({ "quick": quick_cats(), "deep": deep_cats() })
+}
+#[tauri::command]
+async fn scan() -> ScanResult {
+    tauri::async_runtime::spawn_blocking(do_scan)
+        .await
+        .unwrap_or(ScanResult {
+            sizes: HashMap::new(),
+            browsers: vec![],
+            ram_used: 0,
+            ram_total: 0,
+            ram_pct: 0,
+            drives: vec![],
+        })
+}
+#[tauri::command]
+async fn clean(which: String) -> CleanReport {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut s = load_settings();
+        let cats = if which == "deep" { deep_cats() } else { quick_cats() };
+        do_clean(&cats, &mut s)
+    })
+    .await
+    .unwrap_or(CleanReport {
+        freed: 0,
+        skipped: 0,
+        skipped_files: 0,
+        notes: vec!["Clean failed to start".into()],
+        cancelled: false,
+    })
+}
+#[tauri::command]
+fn cancel() {
+    CANCEL.store(true, Ordering::Relaxed);
+}
+#[tauri::command]
+async fn large() -> Vec<FileItem> {
+    tauri::async_runtime::spawn_blocking(large_files).await.unwrap_or_default()
+}
+#[tauri::command]
+async fn duplicates() -> Vec<FileItem> {
+    tauri::async_runtime::spawn_blocking(duplicate_files).await.unwrap_or_default()
+}
+#[tauri::command]
+async fn leftovers_cmd() -> Vec<FileItem> {
+    tauri::async_runtime::spawn_blocking(leftovers).await.unwrap_or_default()
+}
+#[tauri::command]
+fn open_path(path: String) {
+    open_location(&path);
+}
+#[tauri::command]
+fn open_log() {
+    let f = log_file();
+    if let Some(p) = f.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    if !f.exists() {
+        let _ = fs::write(&f, "");
+    }
+    open_location(&f.to_string_lossy());
+}
+#[tauri::command]
+fn log_path() -> String {
+    log_file().to_string_lossy().into_owned()
+}
+#[tauri::command]
+fn ui_ready() {
+    log("Started OK");
+}
+
+pub fn run() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--scheduled-clean") {
+        // Headless scheduled run: uses exactly the toggles left ON.
+        let mut s = load_settings();
+        let cats = if s.runs == "Deep Scan" { deep_cats() } else { quick_cats() };
+        let report = do_clean(&cats, &mut s);
+        log(&format!("Scheduled clean freed={} skipped={}", report.freed, report.skipped));
+        return;
+    }
+    let smoke = args.iter().any(|a| a == "--smoke-ui");
+    log("Program start");
+    tauri::Builder::default()
+        .setup(move |_app| {
+            log("Window created");
+            if smoke {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(10));
+                    log("SMOKE UI OK");
+                    std::process::exit(0);
+                });
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            set_settings,
+            categories,
+            scan,
+            clean,
+            cancel,
+            large,
+            duplicates,
+            leftovers_cmd,
+            open_path,
+            open_log,
+            log_path,
+            ui_ready
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Win Sweep Buddy");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fmt_units() {
+        assert_eq!(fmt(0), "0 B");
+        assert_eq!(fmt(2048), "2 KB");
+        assert_eq!(fmt(5 << 20), "5 MB");
+        assert_eq!(fmt(3 << 30), "3.00 GB");
+    }
+    #[test]
+    fn time_convert() {
+        assert_eq!(to_24h("10:00 AM"), "10:00");
+        assert_eq!(to_24h("7:30 PM"), "19:30");
+        assert_eq!(to_24h("12:15 AM"), "00:15");
+        assert_eq!(to_24h("12:15 PM"), "12:15");
+    }
+    #[test]
+    fn defaults_safe() {
+        // Recycle Bin and Windows.old must default OFF.
+        assert!(!quick_cats()[0].default_on);
+        assert!(!deep_cats()[1].default_on && deep_cats()[1].careful);
+        assert_eq!(quick_cats().len(), 6);
+        assert_eq!(deep_cats().len(), 6);
+    }
+}
