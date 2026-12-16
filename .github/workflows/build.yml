@@ -29,8 +29,8 @@ jobs:
       - name: Verify languages (EN/BN)
         shell: pwsh
         run: |
-          $app = Get-Content -Raw "src/App.tsx"
-          foreach ($marker in @('type Lang = "EN" | "BN"', "EN:", "BN:", "বাংলা")) {
+          $app = Get-Content -Raw -Encoding utf8 "src/App.tsx"
+          foreach ($marker in @("type Lang = keyof typeof T", "EN:", "BN:", "বাংলা")) {
             if (-not $app.Contains($marker)) {
               throw "Language marker missing from src/App.tsx: $marker"
             }
@@ -201,4 +201,3 @@ jobs:
               --title "$TITLE" \
               --notes-file notes.md
           fi
-
