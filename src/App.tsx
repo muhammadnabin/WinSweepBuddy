@@ -65,12 +65,12 @@ interface CleanReport { freed: number; skipped: number; skipped_files: number; n
 interface FileItem { name: string; path: string; size: number; extra: string; group: string }
 interface Settings {
   toggles: Record<string, boolean>; browsers: Record<string, boolean>;
-  reminder: boolean; schedule: boolean; repeat: string; day: string;
+  reminder: boolean; autostart: boolean; schedule: boolean; repeat: string; day: string;
   time: string; runs: string; lang: string; sound: boolean;
   last_clean: string; freed_total: number;
 }
 const DEFAULT_SETTINGS: Settings = {
-  toggles: {}, browsers: {}, reminder: true, schedule: false, repeat: "Weekly",
+  toggles: {}, browsers: {}, reminder: true, autostart: true, schedule: false, repeat: "Weekly",
   day: "Sun", time: "10:00 AM", runs: "Quick Clean", lang: "EN", sound: true,
   last_clean: "Never", freed_total: 0,
 };
@@ -310,6 +310,9 @@ function paintSettings() {
     toggles[0].classList.toggle("on", settings.reminder);
     toggles[0].setAttribute("aria-pressed", String(settings.reminder));
   }
+  const auto = $("#autostartToggle");
+  auto?.classList.toggle("on", settings.autostart);
+  auto?.setAttribute("aria-pressed", String(settings.autostart));
   const sched = $("#scheduleToggle");
   sched?.classList.toggle("on", settings.schedule);
   sched?.setAttribute("aria-pressed", String(settings.schedule));
@@ -725,7 +728,7 @@ export async function initBridge() {
       popup(t().cancelled, t().cancelled, { warn: true });
     }
   });
-  intercept("minBtn", () => { getCurrentWindow().hide().catch(() => {}); }); // minus = hide to tray
+  intercept("minBtn", () => { invoke("hide_to_tray").catch(() => getCurrentWindow().hide().catch(() => {})); }); // minus = hide to tray (Rust cmd: JS hide was silently denied, no allow-hide capability)
   intercept("closeBtn", () => { getCurrentWindow().close().catch(() => {}); });
   const titlebar = $("#titlebar");
   titlebar?.addEventListener("pointerdown", (e) => {
@@ -798,6 +801,7 @@ export async function initBridge() {
   after("#view-settings .tgl", () => {
     const toggles = $$<HTMLElement>("#view-settings .tgl");
     settings.reminder = toggles[0]?.classList.contains("on") ?? settings.reminder;
+    settings.autostart = $("#autostartToggle")?.classList.contains("on") ?? settings.autostart;
     settings.schedule = $("#scheduleToggle")?.classList.contains("on") ?? settings.schedule;
     persist(); paintSettings();
   });

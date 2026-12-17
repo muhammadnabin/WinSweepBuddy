@@ -21,6 +21,7 @@ pub struct Settings {
     pub toggles: HashMap<String, bool>,
     pub browsers: HashMap<String, bool>,
     pub reminder: bool,
+    pub autostart: bool,
     pub schedule: bool,
     pub repeat: String, // Daily | Weekly
     pub day: String,    // Sun..Sat
@@ -37,6 +38,7 @@ impl Default for Settings {
             toggles: HashMap::new(),
             browsers: HashMap::new(),
             reminder: true,
+            autostart: true,
             schedule: false,
             repeat: "Weekly".into(),
             day: "Sun".into(),
@@ -1727,7 +1729,223 @@ fn leftovers() -> Vec<FileItem> {
     leftovers_from(&roots)
 }
 
+
+// ---------------------------------------------------------------- tray reminder
+const REMINDER_THRESHOLD: u64 = 2 * (1 << 30);
+/// Notify only while hidden in the tray (the visible window already
+/// shows the in-app popup), and at most once a day while junk stays
+/// over the threshold. Dropping back under resets the clock, so the
+/// next crossing notifies again.
+fn should_notify(above: bool, hidden: bool, secs_since_last: Option<u64>) -> bool {
+    above && hidden && secs_since_last.map_or(true, |s| s >= 24 * 3600)
+}
+fn quick_junk_total(s: &Settings) -> u64 {
+    // Same total the Dashboard/JS reminder uses (Quick categories),
+    // walked in parallel. Deliberately not do_scan(): that resets the
+    // shared CANCEL flag, which must never un-cancel a user scan.
+    let browser_size: u64 = browsers()
+        .iter()
+        .filter(|b| s.browsers.get(&b.name).copied().unwrap_or(true))
+        .map(|b| b.size)
+        .sum();
+    let cats = quick_cats();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cats
+            .iter()
+            .map(|c| {
+                scope.spawn(move || {
+                    if c.id == "browser" { browser_size } else { size_for(&c.id, s) }
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).sum()
+    })
+}
+fn spawn_reminder_thread(app: tauri::AppHandle) {
+    // The old reminder was JS-only: a popup after the startup/manual
+    // scan, once per session. Hidden in the tray it never re-checked
+    // and the popup was invisible anyway. This Rust thread is the
+    // real background reminder: first check 5 min after launch (so a
+    // --tray autostart reminds promptly), then every 15 min.
+    std::thread::spawn(move || {
+        use tauri::Manager;
+        use tauri_plugin_notification::NotificationExt;
+        std::thread::sleep(Duration::from_secs(5 * 60));
+        let mut last_notified: Option<std::time::Instant> = None;
+        loop {
+            let s = load_settings();
+            if s.reminder && !CANCEL.load(Ordering::Relaxed) {
+                let junk = quick_junk_total(&s);
+                let above = junk > REMINDER_THRESHOLD;
+                if !above {
+                    last_notified = None;
+                } else {
+                    let hidden = app
+                        .get_webview_window("main")
+                        .map(|w| !w.is_visible().unwrap_or(true))
+                        .unwrap_or(false);
+                    if !hidden {
+                        // Visible: the in-app popup covers it; don't
+                        // toast again the moment it is hidden.
+                        last_notified = Some(std::time::Instant::now());
+                    } else if should_notify(
+                        above,
+                        hidden,
+                        last_notified.map(|i| i.elapsed().as_secs()),
+                    ) {
+                        let body = format!(
+                            "{} of junk found. Open Quick Clean to sweep it.",
+                            fmt(junk)
+                        );
+                        match app
+                            .notification()
+                            .builder()
+                            .title("Win Sweep Buddy — junk over 2 GB")
+                            .body(body)
+                            .show()
+                        {
+                            Ok(()) => {
+                                last_notified = Some(std::time::Instant::now());
+                                log(&format!("Tray reminder sent: {} junk", fmt(junk)));
+                            }
+                            Err(e) => log(&format!("Tray reminder failed: {e}")),
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(15 * 60));
+        }
+    });
+}
+
+// ---------------------------------------------------------------- autostart
+/// HKCU Run key -> "<exe>" --tray. Works for installer and portable
+/// alike; re-applied at startup/set_settings so a moved portable exe
+/// self-heals. Toggle off (or uninstall) removes the value.
+fn apply_autostart(s: &Settings) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("reg");
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let result = if s.autostart {
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            cmd.args([
+                "add", key, "/v", "WinSweepBuddy", "/t", "REG_SZ",
+                "/d", &format!("\"{}\" --tray", exe), "/f",
+            ])
+            .output()
+        } else {
+            cmd.args(["delete", key, "/v", "WinSweepBuddy", "/f"]).output()
+        };
+        match result {
+            Ok(o) if o.status.success() => {
+                log(if s.autostart { "Autostart on (--tray)" } else { "Autostart off" })
+            }
+            // Deleting a missing value is success (already off).
+            Ok(_) if !s.autostart => {}
+            Ok(o) => log(&format!(
+                "Autostart error: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => log(&format!("Autostart error {e}")),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = s;
+}
+
 // ---------------------------------------------------------------- schedule
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&apos;")
+}
+fn schedule_task_xml(s: &Settings, exe: &str) -> String {
+    let time = to_24h(&s.time);
+    let trigger = if s.repeat == "Daily" {
+        "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>".to_string()
+    } else {
+        let day = match s.day.as_str() {
+            "Mon" => "Monday", "Tue" => "Tuesday", "Wed" => "Wednesday",
+            "Thu" => "Thursday", "Fri" => "Friday", "Sat" => "Saturday",
+            _ => "Sunday",
+        };
+        format!(
+            "<ScheduleByWeek><DaysOfWeek><{day}/></DaysOfWeek><WeeksInterval>1</WeeksInterval></ScheduleByWeek>"
+        )
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>Muhammad Nabin</Author>
+    <Description>Win Sweep Buddy scheduled clean</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2026-01-01T{time}:00</StartBoundary>
+      <Enabled>true</Enabled>
+      {trigger}
+    </CalendarTrigger>
+  </Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT2H</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{}</Command>
+      <Arguments>--scheduled-clean</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#,
+        xml_escape(exe)
+    )
+}
+fn create_schedule_task(s: &Settings, exe: &str) -> Result<(), String> {
+    // schtasks /XML wants a UTF-16 file.
+    let xml = schedule_task_xml(s, exe);
+    let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let dir = app_dir();
+    let _ = fs::create_dir_all(&dir);
+    let file = dir.join("schedule-task.xml");
+    fs::write(&file, bytes).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("schtasks");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = cmd
+        .args(["/Create", "/TN", "WinSweepBuddy", "/XML"])
+        .arg(&file)
+        .args(["/F"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
 fn apply_schedule(s: &Settings) {
     // Every toggle press used to respawn schtasks (console flash + lag),
     // even when the schedule itself had not changed. Only re-apply when
@@ -1750,52 +1968,59 @@ fn apply_schedule(s: &Settings) {
     let mut cmd = Command::new("schtasks");
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
-    let result = if !s.schedule {
-        cmd.args(["/Delete", "/TN", "WinSweepBuddy", "/F"]).output()
-    } else {
-        let t = to_24h(&s.time);
-        let tr = format!("\"{}\" --scheduled-clean", exe);
-        let mut args = vec![
-            "/Create".into(),
-            "/TN".into(),
-            "WinSweepBuddy".into(),
-            "/TR".into(),
-            tr,
-            "/ST".into(),
-            t,
-            "/F".into(),
-        ];
-        if s.repeat == "Daily" {
-            args.extend(["/SC".into(), "DAILY".into()]);
-        } else {
-            let day = match s.day.as_str() {
-                "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" => s.day.to_uppercase(),
-                _ => "SUN".into(),
-            };
-            args.extend(["/SC".into(), "WEEKLY".into(), "/D".into(), day]);
+    // Normalised to Result<(), String>: XML success has no Output.
+    let result: Result<(), String> = if !s.schedule {
+        match cmd.args(["/Delete", "/TN", "WinSweepBuddy", "/F"]).output() {
+            Ok(o) if o.status.success()
+                || String::from_utf8_lossy(&o.stderr).to_lowercase().contains("cannot find") =>
+            {
+                Ok(())
+            }
+            Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            Err(e) => Err(e.to_string()),
         }
-        cmd.args(&args).output()
+    } else {
+        // Task XML (not plain schtasks flags) so a missed run catches
+        // up: StartWhenAvailable runs it as soon as possible after the
+        // PC was off/asleep at the scheduled time. Runs whether the
+        // app is in the tray or fully closed — Windows launches the
+        // headless --scheduled-clean process itself.
+        match create_schedule_task(s, &exe) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                log(&format!("Schedule XML failed ({e}), falling back to schtasks flags"));
+                let t = to_24h(&s.time);
+                let tr = format!("\"{}\" --scheduled-clean", exe);
+                let mut args = vec![
+                    "/Create".into(), "/TN".into(), "WinSweepBuddy".into(),
+                    "/TR".into(), tr, "/ST".into(), t, "/F".into(),
+                ];
+                if s.repeat == "Daily" {
+                    args.extend(["/SC".into(), "DAILY".into()]);
+                } else {
+                    let day = match s.day.as_str() {
+                        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" => s.day.to_uppercase(),
+                        _ => "SUN".into(),
+                    };
+                    args.extend(["/SC".into(), "WEEKLY".into(), "/D".into(), day]);
+                }
+                match cmd.args(&args).output() {
+                    Ok(o) if o.status.success() => Ok(()),
+                    Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        }
     };
-    // Deleting a task that does not exist is success, not an error to
-    // retry (and log) on every save/startup.
-    let delete_missing = !s.schedule
-        && result.as_ref().map(|o| {
-            !o.status.success()
-                && String::from_utf8_lossy(&o.stderr).to_lowercase().contains("cannot find")
-        }).unwrap_or(false);
     match result {
-        Ok(o) if o.status.success() || delete_missing => {
+        Ok(()) => {
             // Cache only on success, so a failed apply retries next save.
             if let Ok(mut last) = LAST.lock() {
                 *last = Some(sig);
             }
             log("Schedule applied")
         }
-        Ok(o) => log(&format!(
-            "Schedule error: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
-        )),
-        Err(e) => log(&format!("Schedule error {}", e)),
+        Err(e) => log(&format!("Schedule error: {e}")),
     }
 }
 fn to_24h(t: &str) -> String {
@@ -1896,6 +2121,7 @@ async fn set_settings(settings: Settings) -> Settings {
     let settings = merge_settings_for_save(settings, &load_settings());
     save_settings(&settings);
     apply_schedule(&settings);
+    apply_autostart(&settings);
     settings
 }
 #[tauri::command]
@@ -2045,11 +2271,25 @@ fn save_licence() -> Result<String, String> {
 }
 
 #[tauri::command]
+fn hide_to_tray(window: tauri::WebviewWindow) {
+    // Minus button. Done in Rust because the JS window.hide() call was
+    // silently rejected: capabilities had allow-close/allow-minimize but
+    // NOT allow-hide, and the .catch(()=>{}) swallowed the denial — so
+    // minus did nothing while cross worked. Custom commands need no
+    // window capability, so this cannot regress that way.
+    match window.hide() {
+        Ok(()) => log("Hidden to tray (minus)"),
+        Err(e) => log(&format!("Hide to tray failed: {e}")),
+    }
+}
+
+#[tauri::command]
 fn ui_ready() {
     // Re-apply the schedule once at startup: if the task was deleted
     // externally or the exe moved (portable), it self-heals instead of
     // silently never running until a schedule field changes.
     apply_schedule(&load_settings());
+    apply_autostart(&load_settings());
     log("Started OK");
 }
 
@@ -2266,8 +2506,10 @@ pub fn run() {
         return;
     }
     let smoke = args.iter().any(|a| a == "--smoke-ui");
+    let start_in_tray = args.iter().any(|a| a == "--tray");
     log("Program start");
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // Second launch restores the tray-hidden window.
             use tauri::Manager;
@@ -2301,8 +2543,13 @@ pub fn run() {
                     if let Ok(hwnd) = w.hwnd() {
                         strip_native_frame(hwnd.0 as isize);
                     }
-                    let _ = w.show();
-                    let _ = w.set_focus();
+                    if start_in_tray {
+                        // Autostart: stay hidden in the tray, no flash.
+                        log("Started hidden in tray (--tray)");
+                    } else {
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
                 }
             }
             // System tray: minus hides here (off taskbar, app stays
@@ -2333,12 +2580,15 @@ pub fn run() {
                         }
                     })
                     .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click {
+                        let restore = matches!(event, TrayIconEvent::Click {
                             button: MouseButton::Left,
                             button_state: MouseButtonState::Up,
                             ..
-                        } = event
-                        {
+                        } | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        });
+                        if restore {
                             use tauri::Manager;
                             if let Some(w) = tray.app_handle().get_webview_window("main") {
                                 let _ = w.unminimize();
@@ -2352,6 +2602,21 @@ pub fn run() {
                 }
                 let _ = tray.build(app)?;
             }
+            // Notification click restores the window (Windows reports
+            // the click while the toast is on screen).
+            {
+                use tauri::Manager;
+                use tauri_plugin_notification::NotificationExt;
+                let handle = app.handle().clone();
+                let _ = app.notification().on_action(move |_| {
+                    if let Some(w) = handle.get_webview_window("main") {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                });
+            }
+            spawn_reminder_thread(app.handle().clone());
             if smoke {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_secs(10));
@@ -2375,6 +2640,7 @@ pub fn run() {
             open_log,
             log_path,
             save_licence,
+            hide_to_tray,
             ui_ready
         ])
         .run(tauri::generate_context!())
@@ -2402,6 +2668,26 @@ mod tests {
         assert_eq!(explorer_path("E:/Data Output/a b.zip"), r"E:\Data Output\a b.zip");
         assert_eq!(explorer_path(r"\\?\E:\My Info's\dup file.png"), r"E:\My Info's\dup file.png");
         assert_eq!(explorer_path(r"\\?\UNC\server\share\f.txt"), r"\\server\share\f.txt");
+    }
+    #[test]
+    fn tray_reminder_rules() {
+        assert!(should_notify(true, true, None));
+        assert!(!should_notify(true, false, None)); // visible: in-app popup
+        assert!(!should_notify(false, true, None)); // under 2 GB
+        assert!(!should_notify(true, true, Some(3600))); // not spammy
+        assert!(should_notify(true, true, Some(24 * 3600)));
+    }
+    #[test]
+    fn schedule_xml_catches_up_missed_runs() {
+        let mut s = Settings::default();
+        s.repeat = "Weekly".into(); s.day = "Fri".into(); s.time = "7:30 PM".into();
+        let xml = schedule_task_xml(&s, r"C:\Apps\Win Sweep Buddy.exe");
+        assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        assert!(xml.contains("<Friday/>"));
+        assert!(xml.contains("2026-01-01T19:30:00"));
+        assert!(xml.contains("--scheduled-clean"));
+        s.repeat = "Daily".into();
+        assert!(schedule_task_xml(&s, "x.exe").contains("<ScheduleByDay>"));
     }
     #[test]
     fn time_convert() {

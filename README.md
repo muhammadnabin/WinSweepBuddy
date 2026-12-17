@@ -29,10 +29,14 @@ Grab **Setup** (installer) or **Portable** (single exe, no install) from
   location. Includes an Empty Folders & Old Installers finder (Scan for
   Leftovers scans every drive too: empty folders and installer files
   untouched 6+ months). Nothing is ever auto-deleted here.
-- **Settings** — auto sweep reminder at 2 GB of junk, Daily/Weekly
-  scheduled clean (Sun–Sat, analog clock picker) that runs the
+- **Settings** — auto sweep reminder at 2 GB of junk (Windows
+  notification even while hidden in the tray), Start with Windows
+  (hidden in the tray, toggleable), Daily/Weekly scheduled clean
+  (Sun–Sat, analog clock picker, missed runs catch up) that runs the
   Quick/Deep toggles you selected (Windows.old always needs the in-app
   Careful confirm, never a silent scheduled delete), activity log, sound effects with speaker on/off.
+- **System tray** — minus hides to the tray and keeps running in the
+  background; tray click/Open restores, cross/Quit fully exits.
 
 ## Safety first
 

@@ -981,6 +981,12 @@
   .main.fit #view-settings.show .set{flex:.95 1 0}
   /* schedule gets the freed Language-card space, plus a little more */
   .main.fit #view-settings.show .set-schedule{flex:2.55 1 0}
+  /* reminder + autostart share one compact card, two aligned lines */
+  .main.fit #view-settings.show .set-reminder{flex:1.45 1 0}
+  #view-settings .set-reminder{display:flex;flex-direction:column;justify-content:center;gap:10px}
+  #view-settings .set-line{display:grid;grid-template-columns:minmax(0,1fr) 150px;align-items:center;column-gap:16px}
+  #view-settings .set-line .tgl{justify-self:end}
+  @media (max-width:900px){#view-settings .set-line{grid-template-columns:minmax(0,1fr) auto}}
   #view-settings .set-schedule{
     display:flex;flex-direction:column;align-items:stretch;justify-content:center;gap:13px;padding:16px 18px;
   }
@@ -2960,9 +2966,15 @@
               </button>
             </div>
           </div>
-          <div class="set">
-            <div class="tx"><b>Auto sweep reminder</b><p>Reminds you at 2 <span class="unit">GB</span> of junk.</p></div>
-            <button class="tgl on" aria-pressed="true" aria-label="Toggle auto sweep reminder"></button>
+          <div class="set set-reminder">
+            <div class="set-line">
+              <div class="tx"><b>Auto sweep reminder</b><p>Reminds you at 2 <span class="unit">GB</span> of junk, even in the tray.</p></div>
+              <button class="tgl on" aria-pressed="true" aria-label="Toggle auto sweep reminder"></button>
+            </div>
+            <div class="set-line">
+              <div class="tx"><b>Start with Windows</b><p>Starts hidden in the tray, ready to remind you.</p></div>
+              <button class="tgl on" id="autostartToggle" aria-pressed="true" aria-label="Toggle start with Windows"></button>
+            </div>
           </div>
           <div class="set set-schedule">
             <div class="sched-top">
