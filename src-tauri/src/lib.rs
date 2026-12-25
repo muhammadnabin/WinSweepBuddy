@@ -1103,10 +1103,16 @@ fn prune_empty_dirs(root: &Path, depth: u32) {
     }
     if let Ok(rd) = fs::read_dir(root) {
         for e in rd.flatten() {
+            if CANCEL.load(Ordering::Relaxed) {
+                return;
+            }
             if let Ok(m) = e.metadata() {
                 if m.is_dir() && !m.file_type().is_symlink() && !is_reparse(&m) {
                     let p = e.path();
                     prune_empty_dirs(&p, depth + 1);
+                    if CANCEL.load(Ordering::Relaxed) {
+                        return;
+                    }
                     // remove_dir only succeeds when truly empty.
                     let _ = fs::remove_dir(&p);
                 }
@@ -1177,18 +1183,20 @@ fn do_clean(cats: &[Cat], s: &mut Settings) -> CleanReport {
             }
         }
         // Tidy empty subfolders left behind in this category's roots.
-        if matches!(c.id.as_str(), "temp" | "logs" | "wu" | "winold" | "dumps" | "dx" | "delivery" | "browser") {
+        if !CANCEL.load(Ordering::Relaxed)
+            && matches!(c.id.as_str(), "temp" | "logs" | "wu" | "winold" | "dumps" | "dx" | "delivery" | "browser")
+        {
             for root in paths_for(&c.id, s) {
                 prune_empty_dirs(&root, 0);
                 // Windows.old itself must go once empty, or the folder
                 // (and the "previous Windows" entry) lingers forever.
                 // remove_dir only succeeds when truly empty.
-                if c.id == "winold" {
+                if c.id == "winold" && !CANCEL.load(Ordering::Relaxed) {
                     let _ = fs::remove_dir(&root);
                 }
             }
         }
-        if c.id == "privacy" {
+        if c.id == "privacy" && !CANCEL.load(Ordering::Relaxed) {
             // AFTER the .lnk/jump-list files are gone: clearing history
             // first let Explorer rebuild Recent from its cache/registry
             // and under-counted freed bytes.
